@@ -1,0 +1,10 @@
+.ipynb_checkpoints/
+__pycache__/
+.venv/
+venv/
+data/clips_30s/
+data/manifest.csv
+*.wav
+*.mp3
+*.flac
+.DS_Store
