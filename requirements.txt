@@ -1,0 +1,32 @@
+# --- Environnement du projet "Traitement Playlist" ---
+# Set up (voir instructions dans le chat) :
+#   py -3.12 -m venv .venv
+#   .\.venv\Scripts\Activate.ps1
+#   pip install --upgrade pip
+#   pip install -r requirements.txt
+#
+# Note : ffmpeg est requis par le pipeline (conversion mp3/m4a -> wav)
+# mais s'installe au niveau systeme, PAS via pip. Verifier avec :
+#   ffmpeg -version
+
+# --- Deep learning ---
+# torch >= 2.2 supporte Python 3.12
+# Pour une build CPU uniquement (plus legere) :
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+torch>=2.2
+
+# --- Embeddings audio (modele CLAP) ---
+transformers>=4.40
+
+# --- Traitement audio ---
+librosa>=0.10.2
+soundfile>=0.12.1
+
+# --- Detection de refrain ---
+# pychorus est ancien (2019) et n'est pas compatible avec numpy 2.x,
+# d'ou le pin ci-dessous. Si pychorus plante malgre tout, recreer le venv
+# en Python 3.11.
+pychorus>=0.1.1
+
+# --- numpy < 2 obligatoire pour la compatibilite pychorus ---
+numpy<2
