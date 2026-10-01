@@ -1,0 +1,1 @@
+MP3/m4a/...  --ffmpeg-->  WAV (mono, sr cible)  -->  pychorus (refrain)  -->  fenêtre 30 s (librosa)  -->  WAV final
