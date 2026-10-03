@@ -31,11 +31,38 @@ from transformers import ClapModel, ClapProcessor
 
 
 # %% Cellule 2 - Configuration des dossiers
-INPUT_DIR  = Path("Party House")       # playlist d'origine (mp3/m4a/...)
-WAV_DIR    = Path("data/wav")          # WAV complets convertis
-CLIPS_DIR  = Path("data/clips_30s")    # extraits de 30 s
+# Le dossier "Party House" peut se trouver a la racine du projet alors que le
+# notebook est execute depuis notebooks/. On cherche donc le dossier en
+# remontant depuis le dossier courant (et le dossier du notebook si dispo).
+def find_project_dir(name):
+    """Cherche un dossier 'name' en partant du CWD puis en remontant les parents."""
+    candidates = [Path.cwd()]
+    try:
+        candidates.append(Path(__file__).resolve().parent)
+    except NameError:
+        pass  # pas de __file__ dans un vrai notebook / interpreteur
+    bases = []
+    for c in candidates:
+        bases.extend([c, *c.parents])
+    for base in bases:
+        candidate = base / name
+        if candidate.is_dir():
+            return candidate
+    return None
+
+INPUT_DIR  = find_project_dir("Party House")   # playlist d'origine (mp3/m4a/...)
+WAV_DIR    = Path("data/wav")                  # WAV complets convertis
+CLIPS_DIR  = Path("data/clips_30s")            # extraits de 30 s
 EMBED_FILE = Path("data/embeddings.npy")
 NAMES_FILE = Path("data/track_names.npy")
+
+if INPUT_DIR is None:
+    raise FileNotFoundError(
+        "Dossier 'Party House' introuvable. Verifie son nom et son emplacement, "
+        "ou lance le notebook depuis la racine du projet (dossier courant actuel : "
+        f"{Path.cwd()})."
+    )
+print(f"Dossier d'entree : {INPUT_DIR}")
 
 for _d in (WAV_DIR, CLIPS_DIR):
     _d.mkdir(parents=True, exist_ok=True)
@@ -96,6 +123,11 @@ def build_clips():
         p for p in INPUT_DIR.iterdir()
         if p.suffix.lower() in {".mp3", ".m4a", ".wav", ".flac", ".aac"}
     )
+    if not audio_files:
+        print(f"Aucun fichier audio trouve dans {INPUT_DIR} "
+              "(verifie que les fichiers sont directement dans ce dossier, "
+              "sans sous-dossier).")
+        return
     print(f"{len(audio_files)} fichiers detectes.")
     for i, src in enumerate(audio_files, 1):
         wav_path  = WAV_DIR / (src.stem + ".wav")
