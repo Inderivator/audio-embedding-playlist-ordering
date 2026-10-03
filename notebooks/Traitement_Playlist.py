@@ -31,7 +31,7 @@ from transformers import ClapModel, ClapProcessor
 
 
 # %% Cellule 2 - Configuration des dossiers
-INPUT_DIR  = Path("data/raw")          # playlist d'origine (mp3/m4a/...)
+INPUT_DIR  = Path("Party House")       # playlist d'origine (mp3/m4a/...)
 WAV_DIR    = Path("data/wav")          # WAV complets convertis
 CLIPS_DIR  = Path("data/clips_30s")    # extraits de 30 s
 EMBED_FILE = Path("data/embeddings.npy")
