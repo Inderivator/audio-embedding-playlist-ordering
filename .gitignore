@@ -8,3 +8,5 @@ data/manifest.csv
 *.mp3
 *.flac
 .DS_Store
+.aider*
+.env
