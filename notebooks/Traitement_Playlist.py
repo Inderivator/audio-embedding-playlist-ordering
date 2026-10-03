@@ -13,7 +13,7 @@
 #
 # Modele retenu pour un premier test : **CLAP** (laion/clap-htsat-unfused)
 #   - Entree  : audio mono 48 kHz, fenetre max ~10 s par forward
-#   - Sortie  : vecteur d'embedding de dimension 512
+#   - Sortie  : vecteur d'embedding de dimension 512 (selon version: 768)
 #   - Avantage: capte bien le "mood"/timbre, integration simple via transformers
 #   - Alternative a tester ensuite : MERT (24 kHz, oriente musique)
 
@@ -155,6 +155,22 @@ print(f"Modele charge sur {device}.")
 CLAP_SR = 48000
 CLAP_CHUNK = 10.0  # CLAP traite ~10 s d'audio par forward
 
+def _to_audio_vector(out):
+    """Extrait un tenseur (batch, dim) de la sortie de get_audio_features.
+
+    Selon la version de transformers, la sortie est soit directement un
+    tenseur, soit un objet BaseModelOutputWithPooling dont le vecteur utile
+    est le champ pooler_output.
+    """
+    if torch.is_tensor(out):
+        return out
+    if getattr(out, "pooler_output", None) is not None:
+        return out.pooler_output
+    raise TypeError(
+        "Sortie inattendue de get_audio_features : "
+        f"{type(out)} (aucun pooler_output exploitable)."
+    )
+
 def embed_clap(path):
     y, _ = librosa.load(str(path), sr=CLAP_SR, mono=True)
     chunk_len = int(CLAP_CHUNK * CLAP_SR)
@@ -171,7 +187,8 @@ def embed_clap(path):
         inputs = processor(audio=c, sampling_rate=CLAP_SR,
                            return_tensors="pt").to(device)
         with torch.no_grad():
-            emb = model.get_audio_features(**inputs)
+            out = model.get_audio_features(**inputs)
+        emb = _to_audio_vector(out)
         embs.append(emb.cpu().numpy()[0])
     return np.mean(embs, axis=0)
 
