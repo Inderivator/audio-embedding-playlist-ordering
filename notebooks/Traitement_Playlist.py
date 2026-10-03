@@ -168,7 +168,7 @@ def embed_clap(path):
 
     embs = []
     for c in chunks:
-        inputs = processor(audios=c, sampling_rate=CLAP_SR,
+        inputs = processor(audio=c, sampling_rate=CLAP_SR,
                            return_tensors="pt").to(device)
         with torch.no_grad():
             emb = model.get_audio_features(**inputs)
