@@ -23,10 +23,12 @@ librosa>=0.10.2
 soundfile>=0.12.1
 
 # --- Detection de refrain ---
-# pychorus est ancien (2019) et n'est pas compatible avec numpy 2.x,
-# d'ou le pin ci-dessous. Si pychorus plante malgre tout, recreer le venv
-# en Python 3.11.
-pychorus>=0.1.1
+# pychorus n'a qu'une seule version publiee sur PyPI : la 0.1.
+# On pin donc en ==0.1 (et non >=0.1.1, qui est introuvable).
+# pychorus date de 2019 et n'est pas compatible avec numpy 2.x,
+# d'ou le pin numpy<2 ci-dessous. Si pychorus plante malgre tout
+# recreer le venv en Python 3.11.
+ pychorus==0.1
 
 # --- numpy < 2 obligatoire pour la compatibilite pychorus ---
 numpy<2
