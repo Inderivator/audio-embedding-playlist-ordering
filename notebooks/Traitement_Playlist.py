@@ -18,6 +18,7 @@
 #   - Alternative a tester ensuite : MERT (24 kHz, oriente musique)
 
 # %% Cellule 1 - Imports
+import heapq
 import re
 import subprocess
 from pathlib import Path
@@ -274,44 +275,85 @@ embeddings, names = embeddings_full, names_full
 
 
 # %% Cellule 12 - Plus court chemin A -> B dans le graphe de similarite
-def shortest_path(embeddings, start_idx, end_idx):
-    """Dijkstra sur un graphe complet pondere par le cout (1 - cos_sim).
+def shortest_path(embeddings, start_idx, end_idx, min_intermediate=5):
+    """Plus court chemin A -> B comportant AU MOINS `min_intermediate`
+    morceaux intermediaires (donc >= min_intermediate + 1 sauts).
 
-    Cout >= 0 donc valide pour Dijkstra. Sans epaississement : le chemin
-    n'insere un intermediaire que s'il "ponte" reellement A et B.
+    Dijkstra sur un graphe d'etats (morceau, nb_sauts) ou les sauts sont
+    plafonnes une fois le minimum atteint. Le chemin retourne est optimal
+    sous cette contrainte : on n'ajoute pas de detour en plus du minimum
+    exige (mais on en ajoute autant que necessaire pour la respecter).
     """
-    sim = embeddings @ embeddings.T        # deja normalises L2
-    cost = 1.0 - sim
+    if min_intermediate < 0:
+        raise ValueError("min_intermediate doit etre >= 0")
+
+    sim = embeddings @ embeddings.T
+    cost = (1.0 - sim).astype(np.float64)
     np.fill_diagonal(cost, 0.0)
+    n = cost.shape[0]
 
-    _, pred = dijkstra(
-        csr_matrix(cost),
-        directed=False,
-        indices=start_idx,
-        return_predecessors=True,
-    )
+    min_hops  = min_intermediate + 1   # nb de sauts minimum requis
+    cap       = min_hops                # plafond de la couche "sauts"
+    nb_layers = cap + 1
 
-    path, node = [], end_idx
-    while node != start_idx:
-        path.append(node)
-        node = pred[node]
-        if node == -9999:
-            raise ValueError("Aucun chemin trouve.")
-    path.append(start_idx)
-    return path[::-1]
+    start_state = start_idx * nb_layers
+    end_state   = end_idx   * nb_layers + cap
+    nb_states   = n * nb_layers
+
+    dist = np.full(nb_states, np.inf)
+    pred = np.full(nb_states, -1, dtype=np.int64)
+    dist[start_state] = 0.0
+
+    pq = [(0.0, start_state)]
+    while pq:
+        d, s = heapq.heappop(pq)
+        if d > dist[s]:
+            continue
+
+        if s == end_state:
+            # Reconstruction : on ne garde que le morceau (pas la couche).
+            path, cur = [], s
+            while cur != -1:
+                node, _ = divmod(cur, nb_layers)
+                path.append(node)
+                cur = pred[cur]
+            path.reverse()
+            if len(path) != len(set(path)):
+                print("Attention : le chemin repasse par un meme morceau "
+                      "(MIN_INTERMEDIATE probablement trop eleve).")
+            return path
+
+        node, hops = divmod(s, nb_layers)
+        next_hops  = hops + 1 if hops < cap else cap
+        row = cost[node]
+
+        for nxt in range(n):
+            if nxt == node:
+                continue
+            nd = d + row[nxt]
+            ns = nxt * nb_layers + next_hops
+            if nd < dist[ns]:
+                dist[ns] = nd
+                pred[ns] = s
+                heapq.heappush(pq, (nd, ns))
+
+    raise ValueError("Aucun chemin trouve.")
 
 
 # %% Cellule 13 - Execution : choix debut/fin + affichage du chemin
-START = "1"      # numero de reference, nom exact ou fragment
+START = "1"    # numero de reference, nom exact ou fragment
 END   = "382"
+MIN_INTERMEDIATE = 8   # nb minimum de morceaux entre A et B
 
 start_idx = find_track(START, names)
 end_idx   = find_track(END,   names)
 
-path = shortest_path(embeddings, start_idx, end_idx)
+path = shortest_path(embeddings, start_idx, end_idx,
+                     min_intermediate=MIN_INTERMEDIATE)
 
 print(f"Chemin {names[start_idx]}  ->  {names[end_idx]}")
-print(f"{len(path)} morceaux sur {len(names)}\n")
+print(f"{len(path)} morceaux sur {len(names)} "
+      f"({len(path) - 2} intermediaires)\n")
 for k, idx in enumerate(path, 1):
     print(f"{k:3d}. {names[idx]}")
 
