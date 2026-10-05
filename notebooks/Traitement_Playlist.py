@@ -8,7 +8,7 @@
 #   1. Conversion MP3/m4a -> WAV (ffmpeg)
 #   2. Extraction d'un extrait de 30 s (refrain + montee) : pychorus + librosa
 #   3. Embeddings audio avec un modele pre-entraine (CLAP)
-#   4. Tri de la playlist par similarite (plus proche voisin glouton)
+#   4. Plus court chemin entre deux morceaux choisis (Dijkstra)
 #   5. Evaluation vs. l'ordre manuel de reference (numeros dans les noms)
 #
 # Modele retenu pour un premier test : **CLAP** (laion/clap-htsat-unfused)
@@ -26,6 +26,8 @@ import numpy as np
 import librosa
 import soundfile as sf
 import torch
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import dijkstra
 from pychorus import find_chorus
 from transformers import ClapModel, ClapProcessor
 
@@ -53,8 +55,12 @@ def find_project_dir(name):
 INPUT_DIR  = find_project_dir("Party House")   # playlist d'origine (mp3/m4a/...)
 WAV_DIR    = Path("data/wav")                  # WAV complets convertis
 CLIPS_DIR  = Path("data/clips_30s")            # extraits de 30 s
-EMBED_FILE = Path("data/embeddings.npy")
-NAMES_FILE = Path("data/track_names.npy")
+
+# Embeddings : deux jeux distincts pour pouvoir comparer plus tard.
+EMBED_30S_FILE  = Path("data/embeddings_30s.npy")
+NAMES_30S_FILE  = Path("data/track_names_30s.npy")
+EMBED_FULL_FILE = Path("data/embeddings_full.npy")
+NAMES_FULL_FILE = Path("data/track_names_full.npy")
 
 if INPUT_DIR is None:
     raise FileNotFoundError(
@@ -68,7 +74,43 @@ for _d in (WAV_DIR, CLIPS_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
 
-# %% Cellule 3 - Conversion ffmpeg (mp3/m4a -> wav)
+# %% Cellule 3 - Utilitaires de selection de morceau
+def reference_number(name):
+    """Numero de reference present dans le nom du fichier (None si absent)."""
+    m = re.search(r"\d+", name)
+    return int(m.group()) if m else None
+
+
+def find_track(query, names):
+    """Retrouve l'indice d'un morceau a partir de :
+       - son nom exact,
+       - son numero de reference (ex. 42),
+       - un fragment de nom (insensible a la casse)."""
+    q = str(query).strip()
+
+    exact = [i for i, n in enumerate(names) if n == q]
+    if len(exact) == 1:
+        return exact[0]
+
+    if q.isdigit():
+        hits = [i for i, n in enumerate(names) if reference_number(n) == int(q)]
+        if len(hits) == 1:
+            return hits[0]
+
+    sub = [i for i, n in enumerate(names) if q.lower() in n.lower()]
+    if len(sub) == 1:
+        return sub[0]
+
+    candidates = exact or sub
+    if candidates:
+        raise ValueError(
+            f"Ambigu pour {query!r}. Candidats : "
+            f"{[names[i] for i in candidates[:10]]}"
+        )
+    raise ValueError(f"Aucun morceau ne correspond a {query!r}.")
+
+
+# %% Cellule 4 - Conversion ffmpeg (mp3/m4a -> wav)
 def convert_to_wav(input_path, output_path, sr=48000):
     """Convertit n'importe quel format audio en WAV mono 48 kHz via ffmpeg."""
     if output_path.exists():
@@ -83,7 +125,7 @@ def convert_to_wav(input_path, output_path, sr=48000):
     return output_path
 
 
-# %% Cellule 4 - Extraction de 30 s (refrain + montee)
+# %% Cellule 5 - Extraction de 30 s (refrain + montee)
 def extract_30s_with_chorus(input_path, output_path, window=30.0, pre_chorus=12.0):
     """Extrait 30 s en demarrant ~12 s avant le refrain (montee incluse).
 
@@ -117,7 +159,7 @@ def extract_30s_with_chorus(input_path, output_path, window=30.0, pre_chorus=12.
     return output_path
 
 
-# %% Cellule 5 - Definition : conversion + extraction sur toute la playlist
+# %% Cellule 6 - Definition : conversion + extraction sur toute la playlist
 def build_clips():
     audio_files = sorted(
         p for p in INPUT_DIR.iterdir()
@@ -137,11 +179,12 @@ def build_clips():
         print(f"[{i}/{len(audio_files)}] {src.name} -> OK")
 
 
-# %% Cellule 6 - Execution : construction des extraits
-build_clips()
+# %% Cellule 7 - Execution : construction des extraits
+# Deja fait une fois -> laisser commente pour ne pas recalculer.
+# build_clips()
 
 
-# %% Cellule 7 - Chargement du modele CLAP
+# %% Cellule 8 - Chargement du modele CLAP
 MODEL_ID = "laion/clap-htsat-unfused"
 device = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -151,7 +194,7 @@ model = ClapModel.from_pretrained(MODEL_ID).to(device).eval()
 print(f"Modele charge sur {device}.")
 
 
-# %% Cellule 8 - Embeddings CLAP (fenetres glissantes + moyenne)
+# %% Cellule 9 - Embeddings CLAP (fenetres glissantes + moyenne)
 CLAP_SR = 48000
 CLAP_CHUNK = 10.0  # CLAP traite ~10 s d'audio par forward
 
@@ -178,9 +221,10 @@ def embed_clap(path):
     if len(y) <= chunk_len:
         chunks = [y]
     else:
-        hop = chunk_len // 2
+        # Fenetres de 10 s SANS chevauchement : ~2x plus rapide sur CPU
+        # pour un impact negligeable sur la moyenne des embeddings.
         chunks = [y[i:i + chunk_len]
-                  for i in range(0, len(y) - chunk_len + 1, hop)]
+                  for i in range(0, len(y) - chunk_len + 1, chunk_len)]
 
     embs = []
     for c in chunks:
@@ -193,64 +237,87 @@ def embed_clap(path):
     return np.mean(embs, axis=0)
 
 
-# %% Cellule 9 - Definition : calcul + sauvegarde des embeddings
-def compute_embeddings():
-    clip_files = sorted(CLIPS_DIR.glob("*_30s.wav"))
+# %% Cellule 10 - Definition : calcul + sauvegarde des embeddings
+def compute_embeddings(source_dir, embed_file, names_file):
+    """source_dir : WAV_DIR (morceaux entiers) ou CLIPS_DIR (extraits 30 s)."""
+    files = sorted(source_dir.glob("*.wav"))
     names, vectors = [], []
 
-    for i, clip in enumerate(clip_files, 1):
-        vectors.append(embed_clap(clip))
-        names.append(clip.stem.replace("_30s", ""))
-        print(f"[{i}/{len(clip_files)}] embedding {clip.name}")
+    for i, f in enumerate(files, 1):
+        vectors.append(embed_clap(f))
+        names.append(f.stem.replace("_30s", ""))
+        print(f"[{i}/{len(files)}] embedding {f.name}")
 
     embeddings = np.vstack(vectors)
     # Normalisation L2 -> la similarite cosinus = produit scalaire
     embeddings /= np.linalg.norm(embeddings, axis=1, keepdims=True) + 1e-9
 
-    np.save(EMBED_FILE, embeddings)
-    np.save(NAMES_FILE, np.array(names))
-    print(f"Embeddings sauvegardes : {embeddings.shape}")
+    np.save(embed_file, embeddings)
+    np.save(names_file, np.array(names))
+    print(f"Embeddings sauvegardes : {embeddings.shape} -> {embed_file}")
     return embeddings, list(names)
 
 
-# %% Cellule 10 - Execution : calcul des embeddings
-embeddings, names = compute_embeddings()
+# %% Cellule 11 - Execution : calcul des embeddings
+# --- Version extraits 30 s ---
+embeddings_30s, names_30s = compute_embeddings(
+    CLIPS_DIR, EMBED_30S_FILE, NAMES_30S_FILE
+)
+
+# --- Version morceaux entiers ---
+embeddings_full, names_full = compute_embeddings(
+    WAV_DIR, EMBED_FULL_FILE, NAMES_FULL_FILE
+)
+
+# Jeu actif utilise par la suite (basculer ici pour comparer) :
+embeddings, names = embeddings_full, names_full
 
 
-# %% Cellule 11 - Tri de la playlist (plus proche voisin glouton)
-def greedy_playlist_order(embeddings, start_idx=0):
-    """Chemin ou chaque morceau suit le plus similaire non encore pris."""
-    n = len(embeddings)
-    visited = np.zeros(n, dtype=bool)
-    order = [start_idx]
-    visited[start_idx] = True
+# %% Cellule 12 - Plus court chemin A -> B dans le graphe de similarite
+def shortest_path(embeddings, start_idx, end_idx):
+    """Dijkstra sur un graphe complet pondere par le cout (1 - cos_sim).
 
-    sim = embeddings @ embeddings.T  # embeddings deja normalises
-    current = start_idx
-    for _ in range(n - 1):
-        sims = sim[current].copy()
-        sims[visited] = -np.inf
-        nxt = int(np.argmax(sims))
-        order.append(nxt)
-        visited[nxt] = True
-        current = nxt
-    return order
+    Cout >= 0 donc valide pour Dijkstra. Sans epaississement : le chemin
+    n'insere un intermediaire que s'il "ponte" reellement A et B.
+    """
+    sim = embeddings @ embeddings.T        # deja normalises L2
+    cost = 1.0 - sim
+    np.fill_diagonal(cost, 0.0)
 
+    _, pred = dijkstra(
+        csr_matrix(cost),
+        directed=False,
+        indices=start_idx,
+        return_predecessors=True,
+    )
 
-# %% Cellule 12 - Execution : affichage de l'ordre propose
-order = greedy_playlist_order(embeddings)
-print("Ordre propose :")
-for rank, idx in enumerate(order, 1):
-    print(f"{rank:3d}. {names[idx]}")
-
-
-# %% Cellule 13 - Evaluation vs. l'ordre manuel de reference
-# Les morceaux sont numerotes dans leur nom (numero proche => sonorite proche).
-def reference_number(name):
-    m = re.search(r"\d+", name)
-    return int(m.group()) if m else None
+    path, node = [], end_idx
+    while node != start_idx:
+        path.append(node)
+        node = pred[node]
+        if node == -9999:
+            raise ValueError("Aucun chemin trouve.")
+    path.append(start_idx)
+    return path[::-1]
 
 
+# %% Cellule 13 - Execution : choix debut/fin + affichage du chemin
+START = "1"      # numero de reference, nom exact ou fragment
+END   = "382"
+
+start_idx = find_track(START, names)
+end_idx   = find_track(END,   names)
+
+path = shortest_path(embeddings, start_idx, end_idx)
+
+print(f"Chemin {names[start_idx]}  ->  {names[end_idx]}")
+print(f"{len(path)} morceaux sur {len(names)}\n")
+for k, idx in enumerate(path, 1):
+    print(f"{k:3d}. {names[idx]}")
+
+
+# %% Cellule 14 - Evaluation vs. l'ordre manuel de reference
+# Les morceaux sont numerotes dans le nom (numero proche => sonorite proche).
 ref = np.array([reference_number(n) or 0 for n in names])
 sim = embeddings @ embeddings.T
 dist = np.abs(ref[:, None] - ref[None, :])
