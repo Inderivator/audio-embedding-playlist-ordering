@@ -8,7 +8,7 @@
 #   1. Conversion MP3/m4a -> WAV (ffmpeg)
 #   2. Extraction d'un extrait de 30 s (refrain + montee) : pychorus + librosa
 #   3. Embeddings audio avec un modele pre-entraine (CLAP)
-#   4. Plus court chemin entre deux morceaux choisis (Dijkstra)
+#   4. Plus court chemin entre deux morceaux choisis (Dijkstra + epaississement)
 #   5. Evaluation vs. l'ordre manuel de reference (numeros dans les noms)
 #
 # Modele retenu pour un premier test : **CLAP** (laion/clap-htsat-unfused)
@@ -18,7 +18,6 @@
 #   - Alternative a tester ensuite : MERT (24 kHz, oriente musique)
 
 # %% Cellule 1 - Imports
-import heapq
 import re
 import subprocess
 from pathlib import Path
@@ -277,12 +276,25 @@ embeddings, names = embeddings_full, names_full
 # %% Cellule 12 - Plus court chemin A -> B dans le graphe de similarite
 def shortest_path(embeddings, start_idx, end_idx, min_intermediate=5):
     """Plus court chemin A -> B comportant AU MOINS `min_intermediate`
-    morceaux intermediaires (donc >= min_intermediate + 1 sauts).
+    morceaux intermediaires, SANS jamais repasser par un meme morceau.
 
-    Dijkstra sur un graphe d'etats (morceau, nb_sauts) ou les sauts sont
-    plafonnes une fois le minimum atteint. Le chemin retourne est optimal
-    sous cette contrainte : on n'ajoute pas de detour en plus du minimum
-    exige (mais on en ajoute autant que necessaire pour la respecter).
+    Strategie :
+      1. Dijkstra classique pour obtenir le plus court chemin A -> B.
+         Sur un graphe a poids positifs, ce chemin est forcement simple
+         (aucun morceau repete).
+      2. Si ce chemin comporte deja assez d'intermediaires, on s'arrete.
+      3. Sinon, on "epaissit" le chemin par insertions successives : a chaque
+         etape on insere le morceau encore inutilise dont l'insertion coute le
+         moins cher (cost(u, w) + cost(w, v) - cost(u, v)), a la meilleure
+         position. C'est l'heuristique de "plus proche insertion".
+      4. On repete jusqu'a atteindre `min_intermediate` intermediaires, ou
+         jusqu'a ce qu'aucune insertion utile ne soit possible.
+
+    Contrairement a la version precedente (graphe d'etats (morceau, sauts)),
+    ce chemin ne peut PAS revisiter un morceau : l'unicite est garantie. En
+    contrepartie, l'optimalite globale du chemin n'est pas garantie (c'est une
+    heuristique). `min_intermediate = 0` redonne exactement le plus court
+    chemin A -> B.
     """
     if min_intermediate < 0:
         raise ValueError("min_intermediate doit etre >= 0")
@@ -292,52 +304,41 @@ def shortest_path(embeddings, start_idx, end_idx, min_intermediate=5):
     np.fill_diagonal(cost, 0.0)
     n = cost.shape[0]
 
-    min_hops  = min_intermediate + 1   # nb de sauts minimum requis
-    cap       = min_hops                # plafond de la couche "sauts"
-    nb_layers = cap + 1
+    # --- 1. Plus court chemin A -> B (simple par construction) ---
+    csr = csr_matrix(cost)
+    dist, pred = dijkstra(csr, indices=start_idx,
+                          return_predecessors=True)
+    if not np.isfinite(dist[end_idx]):
+        raise ValueError("Aucun chemin trouve.")
 
-    start_state = start_idx * nb_layers
-    end_state   = end_idx   * nb_layers + cap
-    nb_states   = n * nb_layers
+    path, cur = [], end_idx
+    while cur != -9999:  # -9999 = "pas de predecesseur" (convention scipy)
+        path.append(cur)
+        cur = pred[cur]
+    path.reverse()
+    if path[0] != start_idx:
+        raise ValueError("Reconstruction du chemin impossible.")
 
-    dist = np.full(nb_states, np.inf)
-    pred = np.full(nb_states, -1, dtype=np.int64)
-    dist[start_state] = 0.0
+    # --- 2/3. Epaississement par insertions gloutonnes ---
+    used = set(path)
+    while len(path) - 2 < min_intermediate:
+        best_delta, best_pos, best_node = np.inf, -1, -1
+        for i in range(len(path) - 1):
+            u, v = path[i], path[i + 1]
+            deltas = cost[u] + cost[:, v] - cost[u, v]
+            # On interdit d'inserer un morceau deja present dans le chemin.
+            deltas[list(used)] = np.inf
+            w = int(np.argmin(deltas))
+            if deltas[w] < best_delta:
+                best_delta, best_pos, best_node = deltas[w], i + 1, w
+        if best_node < 0:
+            print(f"Impossible d'atteindre {min_intermediate} intermediaires "
+                  "distincts avec ce graphe ; chemin retourne incomplet.")
+            break
+        path.insert(best_pos, best_node)
+        used.add(best_node)
 
-    pq = [(0.0, start_state)]
-    while pq:
-        d, s = heapq.heappop(pq)
-        if d > dist[s]:
-            continue
-
-        if s == end_state:
-            # Reconstruction : on ne garde que le morceau (pas la couche).
-            path, cur = [], s
-            while cur != -1:
-                node, _ = divmod(cur, nb_layers)
-                path.append(node)
-                cur = pred[cur]
-            path.reverse()
-            if len(path) != len(set(path)):
-                print("Attention : le chemin repasse par un meme morceau "
-                      "(MIN_INTERMEDIATE probablement trop eleve).")
-            return path
-
-        node, hops = divmod(s, nb_layers)
-        next_hops  = hops + 1 if hops < cap else cap
-        row = cost[node]
-
-        for nxt in range(n):
-            if nxt == node:
-                continue
-            nd = d + row[nxt]
-            ns = nxt * nb_layers + next_hops
-            if nd < dist[ns]:
-                dist[ns] = nd
-                pred[ns] = s
-                heapq.heappush(pq, (nd, ns))
-
-    raise ValueError("Aucun chemin trouve.")
+    return path
 
 
 # %% Cellule 13 - Execution : choix debut/fin + affichage du chemin
