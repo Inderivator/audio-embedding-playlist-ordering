@@ -1,7 +1,7 @@
 # %% [markdown]
 # # Traitement Playlist
 #
-# Objectif : trier une playlist de 382 sons selon leur "vibe"/"mood",
+# Objectif : trier une playlist selon leur "vibe"/"mood",
 # et non selon le BPM ou les harmoniques comme le ferait un DJ.
 #
 # Pipeline :
@@ -9,7 +9,12 @@
 #   2. Extraction d'un extrait de 30 s (refrain + montee) : pychorus + librosa
 #   3. Embeddings audio avec un modele pre-entraine (CLAP)
 #   4. Plus court chemin entre deux morceaux choisis (Dijkstra + epaississement)
-#   5. Evaluation vs. l'ordre manuel de reference (numeros dans les noms)
+#   5. Evaluation (par genre pour "Playlist_Test", par ordre manuel pour "Party House")
+#
+# Playlists gerees :
+#   - "Playlist_Test" : 6 sous-dossiers par genre (City_Pop, House, Japanese_Pop,
+#     Rock, Synthwave, Trance). On peut choisir un ou plusieurs sous-dossiers.
+#   - "Party House"   : playlist a plat, triee manuellement (numeros dans les noms).
 #
 # Modele retenu pour un premier test : **CLAP** (laion/clap-htsat-unfused)
 #   - Entree  : audio mono 48 kHz, fenetre max ~10 s par forward
@@ -32,10 +37,17 @@ from pychorus import find_chorus
 from transformers import ClapModel, ClapProcessor
 
 
-# %% Cellule 2 - Configuration des dossiers
-# Le dossier "Party House" peut se trouver a la racine du projet alors que le
-# notebook est execute depuis notebooks/. On cherche donc le dossier en
-# remontant depuis le dossier courant (et le dossier du notebook si dispo).
+# %% Cellule 2 - Configuration de la playlist et de la selection
+# Choix de la playlist et des sous-dossiers a traiter :
+#   - PLAYLIST_NAME : nom du dossier de playlist (ex. "Playlist_Test").
+#   - SUBDIRS       : sous-dossiers (genres) a inclure.
+#                     () = tous les sous-dossiers disponibles.
+#                     ex. ("House", "Trance") pour ne traiter que ces deux la.
+#   Pour une playlist "a plat" type "Party House", mettre SUBDIRS = ().
+PLAYLIST_NAME = "Playlist_Test"
+SUBDIRS = ()
+
+
 def find_project_dir(name):
     """Cherche un dossier 'name' en partant du CWD puis en remontant les parents."""
     candidates = [Path.cwd()]
@@ -52,38 +64,63 @@ def find_project_dir(name):
             return candidate
     return None
 
-INPUT_DIR  = find_project_dir("Party House")   # playlist d'origine (mp3/m4a/...)
-WAV_DIR    = Path("data/wav")                  # WAV complets convertis
-CLIPS_DIR  = Path("data/clips_30s")            # extraits de 30 s
 
-# Embeddings : deux jeux distincts pour pouvoir comparer plus tard.
-EMBED_30S_FILE  = Path("data/embeddings_30s.npy")
-NAMES_30S_FILE  = Path("data/track_names_30s.npy")
-EMBED_FULL_FILE = Path("data/embeddings_full.npy")
-NAMES_FULL_FILE = Path("data/track_names_full.npy")
+def selection_tag(playlist_name, subdirs):
+    """Etiquette unique par selection, pour ne pas melanger les calculs."""
+    if not subdirs:
+        return f"{playlist_name}__all"
+    return f"{playlist_name}__" + "-".join(sorted(subdirs))
+
+
+INPUT_DIR = find_project_dir(PLAYLIST_NAME)    # dossier de la playlist
+RUN_TAG   = selection_tag(PLAYLIST_NAME, SUBDIRS)
+
+# Un sous-dossier de sortie par selection -> pas de melange entre playlists/genres.
+WAV_DIR   = Path("data/wav") / RUN_TAG         # WAV complets convertis
+CLIPS_DIR = Path("data/clips_30s") / RUN_TAG   # extraits de 30 s
+
+EMBED_DIR = Path("data/embeddings") / RUN_TAG
+EMBED_30S_FILE  = EMBED_DIR / "embeddings_30s.npy"
+NAMES_30S_FILE  = EMBED_DIR / "track_names_30s.npy"
+EMBED_FULL_FILE = EMBED_DIR / "embeddings_full.npy"
+NAMES_FULL_FILE = EMBED_DIR / "track_names_full.npy"
 
 if INPUT_DIR is None:
     raise FileNotFoundError(
-        "Dossier 'Party House' introuvable. Verifie son nom et son emplacement, "
-        "ou lance le notebook depuis la racine du projet (dossier courant actuel : "
-        f"{Path.cwd()})."
+        f"Dossier de playlist '{PLAYLIST_NAME}' introuvable. Verifie son nom et "
+        "son emplacement, ou lance le notebook depuis la racine du projet "
+        f"(dossier courant actuel : {Path.cwd()})."
     )
-print(f"Dossier d'entree : {INPUT_DIR}")
+print(f"Playlist   : {INPUT_DIR}")
+print(f"Selection  : {SUBDIRS or 'tous les sous-dossiers'}")
+print(f"Tag de run : {RUN_TAG}")
 
-for _d in (WAV_DIR, CLIPS_DIR):
+for _d in (WAV_DIR, CLIPS_DIR, EMBED_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
 
-# %% Cellule 3 - Utilitaires de selection de morceau
+# %% Cellule 3 - Utilitaires de nommage / selection de morceau
 def reference_number(name):
     """Numero de reference present dans le nom du fichier (None si absent)."""
     m = re.search(r"\d+", name)
     return int(m.group()) if m else None
 
 
+def parse_name(name):
+    """Separe (genre, titre) depuis un identifiant 'genre__titre'.
+
+    Renvoie (None, name) si aucun genre n'est encode (playlist a plat type
+    'Party House').
+    """
+    if "__" in name:
+        genre, titre = name.split("__", 1)
+        return genre, titre
+    return None, name
+
+
 def find_track(query, names):
     """Retrouve l'indice d'un morceau a partir de :
-       - son nom exact,
+       - son nom exact (ex. 'House__titre'),
        - son numero de reference (ex. 42),
        - un fragment de nom (insensible a la casse)."""
     q = str(query).strip()
@@ -159,24 +196,67 @@ def extract_30s_with_chorus(input_path, output_path, window=30.0, pre_chorus=12.
     return output_path
 
 
-# %% Cellule 6 - Definition : conversion + extraction sur toute la playlist
+# %% Cellule 6 - Definition : selection + conversion + extraction
+AUDIO_EXTS = {".mp3", ".m4a", ".wav", ".flac", ".aac"}
+
+
+def track_id(genre, stem):
+    """Identifiant unique d'un morceau (prefixe par le genre si present)."""
+    return f"{genre}__{stem}" if genre else stem
+
+
+def list_tracks(input_dir, subdirs=()):
+    """Liste les morceaux a traiter sous forme (chemin_audio, genre|None).
+
+    Deux organisations possibles :
+      - playlist "a plat" : fichiers audio directement dans input_dir
+        (genre = None), ex. "Party House" ;
+      - playlist "par genre" : fichiers audio ranges dans des sous-dossiers
+        (genre = nom du dossier), ex. "Playlist_Test".
+
+    `subdirs` restreint la selection a certains sous-dossiers ; une valeur vide
+    (ou None) prend tous les sous-dossiers disponibles.
+    """
+    direct = sorted(p for p in input_dir.iterdir()
+                    if p.is_file() and p.suffix.lower() in AUDIO_EXTS)
+    if direct:
+        return [(p, None) for p in direct]
+
+    available = sorted(p.name for p in input_dir.iterdir() if p.is_dir())
+    selected = set(subdirs) if subdirs else set(available)
+    unknown = selected - set(available)
+    if unknown:
+        raise ValueError(
+            f"Sous-dossier(s) introuvable(s) dans {input_dir} : "
+            f"{sorted(unknown)}. Disponibles : {available}"
+        )
+
+    tracks = []
+    for name in sorted(selected):
+        files = sorted(p for p in (input_dir / name).iterdir()
+                       if p.is_file() and p.suffix.lower() in AUDIO_EXTS)
+        tracks.extend((p, name) for p in files)
+    return tracks
+
+
 def build_clips():
-    audio_files = sorted(
-        p for p in INPUT_DIR.iterdir()
-        if p.suffix.lower() in {".mp3", ".m4a", ".wav", ".flac", ".aac"}
-    )
-    if not audio_files:
-        print(f"Aucun fichier audio trouve dans {INPUT_DIR} "
-              "(verifie que les fichiers sont directement dans ce dossier, "
-              "sans sous-dossier).")
+    tracks = list_tracks(INPUT_DIR, SUBDIRS)
+    if not tracks:
+        print(f"Aucun fichier audio trouve pour {INPUT_DIR} "
+              f"(selection : {SUBDIRS or 'tous les sous-dossiers'}).")
         return
-    print(f"{len(audio_files)} fichiers detectes.")
-    for i, src in enumerate(audio_files, 1):
-        wav_path  = WAV_DIR / (src.stem + ".wav")
-        clip_path = CLIPS_DIR / (src.stem + "_30s.wav")
+
+    genres = sorted({g for _, g in tracks if g})
+    print(f"{len(tracks)} fichiers detectes"
+          f"{' - genres : ' + ', '.join(genres) if genres else ''}.")
+
+    for i, (src, genre) in enumerate(tracks, 1):
+        tid = track_id(genre, src.stem)
+        wav_path  = WAV_DIR / f"{tid}.wav"
+        clip_path = CLIPS_DIR / f"{tid}_30s.wav"
         convert_to_wav(src, wav_path)
         extract_30s_with_chorus(wav_path, clip_path)
-        print(f"[{i}/{len(audio_files)}] {src.name} -> OK")
+        print(f"[{i}/{len(tracks)}] {src.name} -> {tid} (OK)")
 
 
 # %% Cellule 7 - Execution : construction des extraits
@@ -342,30 +422,72 @@ def shortest_path(embeddings, start_idx, end_idx, min_intermediate=5):
 
 
 # %% Cellule 13 - Execution : choix debut/fin + affichage du chemin
-START = "1"    # numero de reference, nom exact ou fragment
-END   = "382"
+# Les morceaux de "Playlist_Test" n'ont pas de numero : indiquer soit un nom
+# exact (ex. "House__titre"), soit un fragment unique.
+START = None   # ex. "City_Pop__titre" ou un fragment non ambigu
+END   = None
 MIN_INTERMEDIATE = 8   # nb minimum de morceaux entre A et B
 
-start_idx = find_track(START, names)
-end_idx   = find_track(END,   names)
+if START is None or END is None:
+    print("Renseigne START et END (morceaux disponibles ci-dessous).\n")
+    for i, nm in enumerate(names):
+        print(f"  {i:3d}. {nm}")
+else:
+    start_idx = find_track(START, names)
+    end_idx   = find_track(END,   names)
 
-path = shortest_path(embeddings, start_idx, end_idx,
-                     min_intermediate=MIN_INTERMEDIATE)
+    path = shortest_path(embeddings, start_idx, end_idx,
+                         min_intermediate=MIN_INTERMEDIATE)
 
-print(f"Chemin {names[start_idx]}  ->  {names[end_idx]}")
-print(f"{len(path)} morceaux sur {len(names)} "
-      f"({len(path) - 2} intermediaires)\n")
-for k, idx in enumerate(path, 1):
-    print(f"{k:3d}. {names[idx]}")
+    print(f"Chemin {names[start_idx]}  ->  {names[end_idx]}")
+    print(f"{len(path)} morceaux sur {len(names)} "
+          f"({len(path) - 2} intermediaires)\n")
+    for k, idx in enumerate(path, 1):
+        print(f"{k:3d}. {names[idx]}")
 
 
-# %% Cellule 14 - Evaluation vs. l'ordre manuel de reference
-# Les morceaux sont numerotes dans le nom (numero proche => sonorite proche).
-ref = np.array([reference_number(n) or 0 for n in names])
+# %% Cellule 14 - Evaluation
+# Deux references possibles selon la playlist :
+#   - "par genre" (Playlist_Test) : le sous-dossier est l'etiquette de genre.
+#     On mesure la similarite intra-genre vs inter-genre et le k-NN "same genre".
+#   - "ordre manuel" (Party House) : les noms portent un numero (numero proche
+#     => sonorite proche). Correlation entre similarite audio et proximite.
 sim = embeddings @ embeddings.T
-dist = np.abs(ref[:, None] - ref[None, :])
-mask = ~np.eye(len(ref), dtype=bool)
+n = len(names)
+mask = ~np.eye(n, dtype=bool)
 
-# Correlation entre similarite audio et proximite du numero de reference
-corr = np.corrcoef(sim[mask], -dist[mask])[0, 1]
-print(f"Correlation similarite CLAP vs. proximite reference : {corr:.3f}")
+genres = np.array([parse_name(nm)[0] for nm in names])
+has_genre = any(g is not None for g in genres)
+
+if has_genre:
+    # --- Evaluation par genre (Playlist_Test) ---
+    labels = np.array([g if g else "?" for g in genres])
+    print("Repartition par genre :")
+    for g in sorted(set(labels)):
+        print(f"  {g:15s}: {(labels == g).sum()} morceaux")
+
+    same = labels[:, None] == labels[None, :]
+    intra = sim[mask & same].mean()
+    inter = sim[mask & ~same].mean()
+    print(f"\nSimilarite cosinus intra-genre : {intra:.3f}")
+    print(f"Similarite cosinus inter-genre : {inter:.3f}")
+    print(f"Marge (intra - inter)          : {intra - inter:+.3f}  "
+          "(plus grand = mieux)")
+
+    # --- k-NN : part des voisins partageant le meme genre ---
+    for k in (1, 5, 10):
+        kk = min(k, n - 1)
+        neigh = np.argsort(-sim, axis=1)[:, 1:kk + 1]
+        acc = (labels[neigh] == labels[:, None]).mean()
+        print(f"k-NN same-genre (k={kk:2d})       : {acc:.3f}")
+
+# --- Correlation vs. ordre manuel : uniquement pour une playlist a plat,
+#     numerotee (Party House). Ignoree des qu'il y a des genres.
+if not has_genre:
+    ref = np.array([reference_number(nm) or 0 for nm in names])
+    if ref.any():
+        dist = np.abs(ref[:, None] - ref[None, :])
+        corr = np.corrcoef(sim[mask], -dist[mask])[0, 1]
+        print(f"\nCorrelation similarite vs. proximite reference : {corr:.3f}")
+    else:
+        print("\nAucun genre ni numero de reference : evaluation indisponible.")
