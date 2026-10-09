@@ -318,8 +318,23 @@ def embed_clap(path):
 
 
 # %% Cellule 10 - Definition : calcul + sauvegarde des embeddings
-def compute_embeddings(source_dir, embed_file, names_file):
-    """source_dir : WAV_DIR (morceaux entiers) ou CLIPS_DIR (extraits 30 s)."""
+def compute_embeddings(source_dir, embed_file, names_file, force=False):
+    """source_dir : WAV_DIR (morceaux entiers) ou CLIPS_DIR (extraits 30 s).
+
+    Si `force=False` (defaut) et que les fichiers d'embeddings existent deja,
+    on les RECHARGE depuis le disque au lieu de tout recalculer. Pratique : on
+    peut relancer cette cellule sans repayer plusieurs minutes de calcul.
+
+    Mets `force=True` pour forcer un recalcul (par ex. apres avoir change les
+    WAV, ou change de modele).
+    """
+    if not force and embed_file.exists() and names_file.exists():
+        embeddings = np.load(embed_file)
+        names = list(np.load(names_file))
+        print(f"Embeddings recharges depuis le disque : "
+              f"{embeddings.shape} <- {embed_file}")
+        return embeddings, names
+
     files = sorted(source_dir.glob("*.wav"))
     names, vectors = [], []
 
@@ -338,22 +353,34 @@ def compute_embeddings(source_dir, embed_file, names_file):
     return embeddings, list(names)
 
 
-# %% Cellule 11 - Execution : calcul des embeddings
-# --- Version extraits 30 s ---
+# %% Cellule 11 - Execution : calcul des embeddings (les deux jeux)
+# Calcule (ou recharge depuis le disque) les embeddings des deux sources.
+# On garde les DEUX en memoire : le choix du jeu actif se fait dans la cellule
+# suivante, sans avoir a recalculer quoi que ce soit.
+#
+# Pour forcer un recalcul apres avoir change des WAV, passer force=True.
+FORCE_RECOMPUTE = False
+
 embeddings_30s, names_30s = compute_embeddings(
-    CLIPS_DIR, EMBED_30S_FILE, NAMES_30S_FILE
+    CLIPS_DIR, EMBED_30S_FILE, NAMES_30S_FILE, force=FORCE_RECOMPUTE
 )
-
-# --- Version morceaux entiers ---
 embeddings_full, names_full = compute_embeddings(
-    WAV_DIR, EMBED_FULL_FILE, NAMES_FULL_FILE
+    WAV_DIR, EMBED_FULL_FILE, NAMES_FULL_FILE, force=FORCE_RECOMPUTE
 )
 
-# Jeu actif utilise par la suite (basculer ici pour comparer) :
+
+# %% Cellule 12 - Selection du jeu d'embeddings actif
+# Uniquement cette cellule a relancer pour comparer 30 s vs. morceaux entiers.
+# Bascule la ligne ci-dessous entre :
+#   embeddings, names = embeddings_30s, names_30s     # extraits 30 s
+#   embeddings, names = embeddings_full, names_full   # morceaux entiers
 embeddings, names = embeddings_full, names_full
 
+print(f"Jeu actif : {embeddings.shape[0]} morceaux, "
+      f"dim = {embeddings.shape[1]}")
 
-# %% Cellule 12 - Plus court chemin A -> B dans le graphe de similarite
+
+# %% Cellule 13 - Plus court chemin A -> B dans le graphe de similarite
 def shortest_path(embeddings, start_idx, end_idx, min_intermediate=5):
     """Plus court chemin A -> B comportant AU MOINS `min_intermediate`
     morceaux intermediaires, SANS jamais repasser par un meme morceau.
@@ -421,7 +448,7 @@ def shortest_path(embeddings, start_idx, end_idx, min_intermediate=5):
     return path
 
 
-# %% Cellule 13 - Execution : choix debut/fin + affichage du chemin
+# %% Cellule 14 - Execution : choix debut/fin + affichage du chemin
 # Les morceaux de "Playlist_Test" n'ont pas de numero : indiquer soit un nom
 # exact (ex. "House__titre"), soit un fragment unique.
 START = None   # ex. "City_Pop__titre" ou un fragment non ambigu
@@ -446,7 +473,7 @@ else:
         print(f"{k:3d}. {names[idx]}")
 
 
-# %% Cellule 14 - Evaluation
+# %% Cellule 15 - Evaluation
 # Metriques retenues (celles qui apportent vraiment de l'information) :
 #   - k-NN "same genre" a k=1 et k=5 (le k=10 est ecarte : avec 10 morceaux par
 #     genre, la moitie du genre entre dans le voisinage -> chiffre bruite).
@@ -457,7 +484,7 @@ else:
 #
 # Rappel : ces metriques valident le pipeline et une tache GROSSIERE (classer des
 # genres eloignes). Elles ne mesurent PAS l'ordre fin / la "vibe", a juger via la
-# cellule 13 (chemin) et un jugement manuel des transitions.
+# cellule 14 (chemin) et un jugement manuel des transitions.
 sim = embeddings @ embeddings.T
 n = len(names)
 mask = ~np.eye(n, dtype=bool)
