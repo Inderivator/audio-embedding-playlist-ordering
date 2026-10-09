@@ -447,11 +447,17 @@ else:
 
 
 # %% Cellule 14 - Evaluation
-# Deux references possibles selon la playlist :
-#   - "par genre" (Playlist_Test) : le sous-dossier est l'etiquette de genre.
-#     On mesure la similarite intra-genre vs inter-genre et le k-NN "same genre".
-#   - "ordre manuel" (Party House) : les noms portent un numero (numero proche
-#     => sonorite proche). Correlation entre similarite audio et proximite.
+# Metriques retenues (celles qui apportent vraiment de l'information) :
+#   - k-NN "same genre" a k=1 et k=5 (le k=10 est ecarte : avec 10 morceaux par
+#     genre, la moitie du genre entre dans le voisinage -> chiffre bruite).
+#   - comparaison a des BASELINES (embeddings aleatoires et MFCC) : sans echelle,
+#     un chiffre comme 0.97 ne veut rien dire.
+#   - matrice de confusion genre x genre (voisin le plus proche) : montre QUELLES
+#     paires de genres se confondent, i.e. la structure perceptuelle utile.
+#
+# Rappel : ces metriques valident le pipeline et une tache GROSSIERE (classer des
+# genres eloignes). Elles ne mesurent PAS l'ordre fin / la "vibe", a juger via la
+# cellule 13 (chemin) et un jugement manuel des transitions.
 sim = embeddings @ embeddings.T
 n = len(names)
 mask = ~np.eye(n, dtype=bool)
@@ -459,27 +465,82 @@ mask = ~np.eye(n, dtype=bool)
 genres = np.array([parse_name(nm)[0] for nm in names])
 has_genre = any(g is not None for g in genres)
 
+
+def genre_metrics(labels, sim, ks=(1, 5)):
+    """(intra, inter, {k: acc_knn_same_genre}) pour une matrice de similarite."""
+    m = ~np.eye(len(labels), dtype=bool)
+    same = labels[:, None] == labels[None, :]
+    intra = sim[m & same].mean()
+    inter = sim[m & ~same].mean()
+    knn = {}
+    for k in ks:
+        kk = min(k, len(labels) - 1)
+        neigh = np.argsort(-sim, axis=1)[:, 1:kk + 1]
+        knn[k] = (labels[neigh] == labels[:, None]).mean()
+    return intra, inter, knn
+
+
 if has_genre:
     # --- Evaluation par genre (Playlist_Test) ---
     labels = np.array([g if g else "?" for g in genres])
+    genres_sorted = sorted(set(labels))
+    n_genres = len(genres_sorted)
+    chance = 1.0 / n_genres  # proba de tomber sur le meme genre au hasard
+
     print("Repartition par genre :")
-    for g in sorted(set(labels)):
+    for g in genres_sorted:
         print(f"  {g:15s}: {(labels == g).sum()} morceaux")
+    print(f"\nBaseline hasard (same-genre) : {chance:.3f}")
 
-    same = labels[:, None] == labels[None, :]
-    intra = sim[mask & same].mean()
-    inter = sim[mask & ~same].mean()
-    print(f"\nSimilarite cosinus intra-genre : {intra:.3f}")
-    print(f"Similarite cosinus inter-genre : {inter:.3f}")
-    print(f"Marge (intra - inter)          : {intra - inter:+.3f}  "
-          "(plus grand = mieux)")
+    # --- Baseline 1 : embeddings aleatoires (plancher absolu) ---
+    rng = np.random.default_rng(0)
+    rand_emb = rng.standard_normal(embeddings.shape)
+    rand_emb /= np.linalg.norm(rand_emb, axis=1, keepdims=True) + 1e-9
+    sim_rand = rand_emb @ rand_emb.T
 
-    # --- k-NN : part des voisins partageant le meme genre ---
-    for k in (1, 5, 10):
-        kk = min(k, n - 1)
-        neigh = np.argsort(-sim, axis=1)[:, 1:kk + 1]
-        acc = (labels[neigh] == labels[:, None]).mean()
-        print(f"k-NN same-genre (k={kk:2d})       : {acc:.3f}")
+    # --- Baseline 2 : MFCC (timbre grossier, sans apprentissage) ---
+    def mfcc_features(source_dir, names, sr=22050, n_mfcc=20):
+        feats = []
+        for nm in names:
+            y, _ = librosa.load(str(source_dir / f"{nm}.wav"), sr=sr, mono=True)
+            mfcc = librosa.feature.mfcc(y=y, sr=sr, n_mfcc=n_mfcc)
+            feats.append(np.concatenate([mfcc.mean(axis=1), mfcc.std(axis=1)]))
+        m = np.vstack(feats)
+        m -= m.mean(axis=0, keepdims=True)   # centrage
+        m /= np.linalg.norm(m, axis=1, keepdims=True) + 1e-9
+        return m
+
+    sim_mfcc = None
+    try:
+        mfcc_emb = mfcc_features(WAV_DIR, names)
+        sim_mfcc = mfcc_emb @ mfcc_emb.T
+    except Exception as e:
+        print(f"\n(MFCC indisponible : {e})")
+
+    # --- Tableau comparatif : CLAP vs baselines ---
+    print("\nComparaison des modeles (same-genre k-NN, plus grand = mieux) :")
+    print(f"  {'modele':<12s} {'k=1':>8s} {'k=5':>8s} {'marge intra-inter':>20s}")
+    rows = [("CLAP", sim), ("random", sim_rand)]
+    if sim_mfcc is not None:
+        rows.append(("MFCC", sim_mfcc))
+    for name_m, s in rows:
+        intra, inter, knn = genre_metrics(labels, s)
+        print(f"  {name_m:<12s} {knn[1]:>8.3f} {knn[5]:>8.3f} "
+              f"{intra - inter:>+20.3f}")
+
+    # --- Matrice de confusion (CLAP) : genre reel x genre du + proche voisin ---
+    idx = {g: i for i, g in enumerate(genres_sorted)}
+    cm = np.zeros((n_genres, n_genres), dtype=int)
+    neigh1 = np.argsort(-sim, axis=1)[:, 1]  # plus proche voisin (k=1)
+    for i, g in enumerate(labels):
+        cm[idx[g], idx[labels[neigh1[i]]]] += 1
+
+    print("\nMatrice de confusion (CLAP, voisin le plus proche) :")
+    print("  lignes = genre reel, colonnes = genre du plus proche voisin")
+    print("  " + " " * 15 + "".join(f"{g[:8]:>9s}" for g in genres_sorted))
+    for i, g in enumerate(genres_sorted):
+        row = "".join(f"{cm[i, j]:>9d}" for j in range(n_genres))
+        print(f"  {g:15s}{row}")
 
 # --- Correlation vs. ordre manuel : uniquement pour une playlist a plat,
 #     numerotee (Party House). Ignoree des qu'il y a des genres.
