@@ -352,9 +352,9 @@ def shortest_path(embeddings, start_idx, end_idx, min_intermediate=5):
 # %% Cellule 12 - Execution : choix debut/fin + affichage du chemin
 # Les morceaux n'ont pas de numero : indiquer soit un nom exact
 # (ex. "House__titre"), soit un fragment unique.
-START = None   # ex. "City_Pop__titre" ou un fragment non ambigu
-END   = None
-MIN_INTERMEDIATE = 8   # nb minimum de morceaux entre A et B
+START = "City_Pop__Bye-Bye Lover"   # ex. "City_Pop__titre" ou un fragment non ambigu
+END   = "Trance__real fellas (Extended Mix)"
+MIN_INTERMEDIATE = 58   # nb minimum de morceaux entre A et B
 
 if START is None or END is None:
     print("Renseigne START et END (morceaux disponibles ci-dessous).\n")
