@@ -237,6 +237,110 @@ def embed_clap(path):
     return np.mean(embs, axis=0)
 
 
+# %% Cellule 8b - Diagnostic : CLAP normalise-t-il deja chaque tranche ?
+# Question traitee : les vecteurs produits par embed_clap, AVANT moyenne,
+# ont-ils deja une norme L2 = 1 ?
+#
+#   - Si OUI : ||moyenne|| (avant renormalisation) est directement dans
+#     [0, 1] et mesure la COHERENCE entre tranches du morceau. Cette info
+#     est detruite par la renormalisation de la cellule 9 : si elle nous
+#     interesse, il faut la sauvegarder AVANT cette normalisation.
+#   - Dans TOUS les cas, la renormalisation de la cellule 9 reste
+#     NECESSAIRE : elle ne sert pas a "re-normaliser" les tranches, elle
+#     sert a faire du barycentre (norme <= 1) un vecteur unitaire, afin que
+#     `embeddings @ embeddings.T` soit un vrai cosinus et non un produit
+#     scalaire pondere par les normes (biais de "hubness" sinon).
+#
+# A executer APRES la cellule 7 (modele) et la cellule 8 (_to_audio_vector),
+# et apres avoir au moins un WAV dans WAV_DIR (cellule 6 -> build_wavs()).
+# Le verdict depend de la version de transformers et du MODEL_ID : on le
+# mesure empiriquement plutot que de le deduire du code source.
+#
+# Mettre RUN_NORM_CHECK = False pour ne rien executer.
+
+RUN_NORM_CHECK = True
+NORM_TOL = 1e-3      # tolerance pour considerer que ||v|| == 1
+NORM_N_CHUNKS = 5    # nb de tranches testees sur le premier WAV
+
+
+def check_chunk_normalization(sample=None, n_chunks=NORM_N_CHUNKS):
+    """Mesure la norme L2 des vecteurs CLAP *par tranche* (avant moyenne).
+
+    Renvoie un dict {'normalized', 'norms', 'mean', 'std', 'shape', 'sample'}
+    ou None si aucun WAV n'est disponible.
+
+    'normalized' vaut True si TOUTES les normes valent ~1 (tolerance NORM_TOL).
+    """
+    from transformers import __version__ as tf_version
+
+    files = sorted(WAV_DIR.glob("*.wav"))
+    if not files:
+        print(f"Aucun WAV dans {WAV_DIR} : lance d'abord build_wavs() "
+              "(cellule 6).")
+        return None
+    path = files[0] if sample is None else Path(sample)
+    if not path.exists():
+        print(f"Fichier introuvable : {path}")
+        return None
+
+    y, _ = librosa.load(str(path), sr=CLAP_SR, mono=True)
+    chunk_len = int(CLAP_CHUNK * CLAP_SR)
+    if len(y) <= chunk_len:
+        chunks = [y]
+    else:
+        chunks = [y[i:i + chunk_len]
+                  for i in range(0, len(y) - chunk_len + 1, chunk_len)]
+    chunks = chunks[:n_chunks]
+
+    norms, dims = [], []
+    for c in chunks:
+        inputs = processor(audio=c, sampling_rate=CLAP_SR,
+                           return_tensors="pt").to(device)
+        with torch.no_grad():
+            out = model.get_audio_features(**inputs)
+        v = _to_audio_vector(out).cpu().numpy()[0]
+        norms.append(float(np.linalg.norm(v)))
+        dims.append(v.shape[0])
+
+    norms = np.array(norms)
+    normalized = bool(np.allclose(norms, 1.0, atol=NORM_TOL))
+
+    print(f"\n--- Normes L2 des tranches CLAP ---")
+    print(f"Modele      : {MODEL_ID}")
+    print(f"transformers: {tf_version}")
+    print(f"Fichier     : {path.name}")
+    print(f"Dimension   : {dims[0]}  ({len(chunks)} tranche(s) testee(s))")
+    for i, v in enumerate(norms):
+        print(f"  tranche {i} : ||v|| = {v:.6f}")
+    print(f"  moyenne = {norms.mean():.6f}   ecart-type = {norms.std():.6f}")
+
+    if normalized:
+        print("  => CLAP NORMALISE DEJA chaque tranche (norme = 1).")
+        print("     ||moyenne|| est alors dans [0, 1] et mesure la COHERENCE")
+        print("     entre tranches : 1 = morceau monolithique, ~0.4 = morceau")
+        print("     tres heterogene (barycentre fictif, cf. discussion).")
+        print("     Cette valeur est DETRUITE par la cellule 9 : la sauver")
+        print("     avant si on veut l'utiliser comme feature.")
+    else:
+        print("  => CLAP NE NORMALISE PAS les tranches (norme != 1).")
+        print("     ||moyenne|| depend de l'echelle du modele et du nombre de")
+        print("     tranches : non interpretable tel quel (il faudrait le")
+        print("     diviser par la moyenne des normes des tranches).")
+
+    print("  Dans les deux cas, la renormalisation de la cellule 9 reste")
+    print("  NECESSAIRE : `embeddings @ embeddings.T` doit etre un cosinus.")
+    print("  Sans elle, sim[i,j] = cos(i,j) * ||i|| * ||j|| -> les morceaux")
+    print("  a forte norme deviennent des 'hubs' et attirent les chemins.")
+
+    return {"normalized": normalized, "norms": norms,
+            "mean": float(norms.mean()), "std": float(norms.std()),
+            "shape": (dims[0], len(chunks)), "sample": path}
+
+
+if RUN_NORM_CHECK:
+    NORM_REPORT = check_chunk_normalization()
+
+
 # %% Cellule 9 - Definition : calcul + sauvegarde des embeddings
 def compute_embeddings(force=False):
     """Calcule (ou recharge) les embeddings des WAV complets.
