@@ -29,6 +29,7 @@ import librosa
 import torch
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import dijkstra
+from scipy.stats import rankdata
 from transformers import ClapModel, ClapProcessor
 
 
@@ -375,33 +376,39 @@ else:
 
 
 # %% Cellule 13 - Evaluation
-# Deux familles de metriques, pour deux questions differentes :
+# Deux familles de metriques, pour deux questions differentes.
+# On ne garde que celles qui sont (a) interpretables, (b) honnetement
+# referencees (valeur analytique connue OU null teste par permutation).
 #
 # A. QUALITE DE LA GEOMETRIE (comparaison inter-modeles, a embedding fixe)
-#    - kNN "same genre" a k=1 et k=5 (k=10 ecarte : bruite avec 10 par genre)
-#    - Lift "same artiste" INTRA-genre (teste la granularite au-dela du genre)
-#    - Baselines : embeddings aleatoires (plancher absolu) et MFCC
-#      (baseline non-neuronale, pour mesurer l'apport d'un modele pre-entraine)
-#    - Matrice de confusion genre x genre (quelles paires se confondent)
+#    - kNN "same genre" a k=1 et k=5 :
+#        fraction des k plus proches voisins (embedding) qui partagent le
+#        genre. 1.0 = parfait, ~1/N_genres = hasard.
+#    - AUC-genre :
+#        probabilite qu'une paire de meme genre soit plus similaire qu'une
+#        paire de genres differents. 1.0 = parfait, 0.5 = hasard. Plus robuste
+#        que la marge intra/inter (independante du nombre de genres et des
+#        seuils).
+#    - Matrice de confusion genre x genre : quelles paires de genres se
+#        confondent (utile pour diagnostiquer les niveaux de difficulte).
+#    (Pas de baseline aleatoire : sa valeur est analytique (kNN ~ 1/N, AUC 0.5).
+#     Pas de baseline MFCC : le choix du modele pre-entraine est tranche.)
 #
 # B. QUALITE DE L'ORDRE (sur le chemin produit en cellule 12)
-#    - Cout moyen consecutif, saut max, nb de "gros sauts" (> P90 global)
-#    - kNN preservation ±w : les voisins embedding restent-ils proches dans
-#      l'ordre final ?
-#    - Spearman : distance embedding vs distance de position (proche de 1 = bon)
-#    - Comparaison a la distribution NULLE par permutations (meme embedding,
-#      ordre aleatoire) -> z-score et percentile. C'est le juge honnete de
-#      "l'algo fait mieux que le hasard", pas "l'ordre me plait".
+#    - Cout moyen consecutif : fluidite moyenne des transitions.
+#    - kNN preservation +/-w : les k plus proches voisins (embedding) d'un
+#        morceau restent-ils proches dans l'ordre final ?
+#    - Comparaison NULLE par permutations : memes embeddings, ordres
+#        aleatoires de meme taille -> z-score et percentile. C'est le juge
+#        honnete de "l'algo fait mieux que le hasard".
+#    (Spearman supprime : redondant avec le cout consecutif et kNN preservation.)
 #
 # Rappel : (A) valide une tache GROSSIERE (classer des genres), (B) mesure la
 # FLUIDITE de l'ordre. Ni l'une ni l'autre ne mesure "ce qui te plait" : le
 # jugement final reste l'ecoute (idealement avec ~20 paires annotees a la main).
 
-from scipy.stats import spearmanr
-
 sim = embeddings @ embeddings.T
 n = len(names)
-mask = ~np.eye(n, dtype=bool)
 
 labels = np.array([parse_name(nm)[0] for nm in names])
 genres_sorted = sorted(set(labels))
@@ -411,141 +418,47 @@ chance = 1.0 / n_genres
 
 # --- Helpers Section A : qualite de la geometrie ---
 
-def genre_metrics(labels, sim, ks=(1, 5)):
-    """(intra, inter, {k: acc_knn_same_genre}) pour une matrice de similarite."""
-    m = ~np.eye(len(labels), dtype=bool)
-    same = labels[:, None] == labels[None, :]
-    intra = sim[m & same].mean()
-    inter = sim[m & ~same].mean()
-    knn = {}
-    for k in ks:
-        kk = min(k, len(labels) - 1)
-        neigh = np.argsort(-sim, axis=1)[:, 1:kk + 1]
-        knn[k] = (labels[neigh] == labels[:, None]).mean()
-    return intra, inter, knn
+def knn_same_genre(labels, sim, k=1):
+    """Fraction des k plus proches voisins (embedding) qui partagent le genre.
 
-
-def parse_artist(title):
-    """Heuristique : 'Artiste - Titre' -> 'Artiste' (None si introuvable).
-
-    Adapte les separateurs au format reel de tes noms de fichiers. Le lift
-    n'est calculable que si cette fonction renvoie un artiste pour au moins
-    une majorite de morceaux.
+    1.0 = classement parfait ; ~1 / N_genres = hasard.
     """
-    for sep in (" - ", " – ", " — "):
-        if sep in title:
-            return title.split(sep, 1)[0].strip()
-    return None
+    kk = min(k, len(labels) - 1)
+    neigh = np.argsort(-sim, axis=1)[:, 1:kk + 1]
+    return float((labels[neigh] == labels[:, None]).mean())
 
 
-def artist_lift_intra_genre(sim, names, k=5, verbose=True):
-    """Lift "meme artiste" a l'interieur d'un meme genre.
+def auc_same_genre(labels, sim):
+    """AUC "meme genre" (Mann-Whitney sur les paires).
 
-    Mesure si le modele rapproche deux morceaux du meme artiste PLUS que le
-    hasard d'un tirage uniforme parmi les morceaux du meme genre. Un lift
-    proche de 1 => le modele ne capte que le genre. Un lift > 1 => il capte
-    une "patte artistique" au-dela du genre.
-
-    Renvoie {'lift', 'obs', 'baseline', 'n'} ou None si pas assez de paires.
+    Probabilite qu'une paire de meme genre soit jugee PLUS similaire qu'une
+    paire de genres differents. 1.0 = classement parfait, 0.5 = hasard.
+    Independante du nombre de genres et du seuil de voisinage, contrairement
+    a la marge intra/inter et a kNN. Robuste.
     """
-    parsed = [parse_name(nm) for nm in names]
-    genres_arr = [g for g, _ in parsed]
-    artists_arr = [parse_artist(t) for _, t in parsed]
-
-    n_parsed = sum(1 for a in artists_arr if a is not None)
-    if verbose:
-        print(f"\nArtistes detectes : {n_parsed}/{len(names)}")
-        if n_parsed < len(names) // 2:
-            print("  (Heuristique de parsing probablement inadaptee : adapte "
-                  "parse_artist au format de tes noms.)")
-
-    baselines, observed = [], []
-    for i in range(len(names)):
-        if artists_arr[i] is None or genres_arr[i] is None:
-            continue
-        same_genre_idx = [
-            j for j in range(len(names))
-            if j != i
-            and genres_arr[j] == genres_arr[i]
-            and artists_arr[j] is not None
-        ]
-        if len(same_genre_idx) < 2:
-            continue
-        same_artist = np.array(
-            [artists_arr[j] == artists_arr[i] for j in same_genre_idx]
-        )
-        if not same_artist.any():
-            continue
-        base = same_artist.mean()
-        sims_to = sim[i, same_genre_idx]
-        top_k_local = np.argsort(-sims_to)[:k]
-        obs = same_artist[top_k_local].mean()
-        baselines.append(base)
-        observed.append(obs)
-
-    if not baselines:
-        if verbose:
-            print("  (Pas assez de paires intra-genre same-artiste pour "
-                  "calculer un lift.)")
-        return None
-
-    return {
-        "lift": float(np.mean(observed) / (np.mean(baselines) + 1e-12)),
-        "obs": float(np.mean(observed)),
-        "baseline": float(np.mean(baselines)),
-        "n": len(baselines),
-    }
-
-
-def mfcc_features(source_dir, names, sr=22050, n_mfcc=20):
-    """Baseline non-neuronale : moyenne + ecart-type de 20 MFCC."""
-    feats = []
-    for nm in names:
-        y, _ = librosa.load(str(source_dir / f"{nm}.wav"), sr=sr, mono=True)
-        mfcc = librosa.feature.mfcc(y=y, sr=sr, n_mfcc=n_mfcc)
-        feats.append(np.concatenate([mfcc.mean(axis=1), mfcc.std(axis=1)]))
-    m = np.vstack(feats)
-    m -= m.mean(axis=0, keepdims=True)
-    m /= np.linalg.norm(m, axis=1, keepdims=True) + 1e-9
-    return m
+    iu = np.triu_indices(len(labels), k=1)
+    same = (labels[:, None] == labels[None, :])[iu]
+    sim_pairs = sim[iu]
+    n_pos = int(same.sum())
+    n_neg = int((~same).sum())
+    if n_pos == 0 or n_neg == 0:
+        return float("nan")
+    # Rang moyen (gestion correcte des ex aequo) -> AUC via U de Mann-Whitney.
+    ranks = rankdata(sim_pairs)
+    r_pos = float(ranks[same].sum())
+    return (r_pos - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg)
 
 
 # --- Helpers Section B : qualite de l'ordre ---
 
-def path_metrics(order, sim, p90_cost):
-    """Metriques de fluidite sur un ordre (liste d'indices)."""
+def mean_consecutive_cost(order, sim):
+    """Cout moyen (1 - similarite) entre morceaux consecutifs de l'ordre."""
     order = np.asarray(order)
-    costs = 1.0 - sim[order[:-1], order[1:]]
-    return {
-        "mean_cost": float(costs.mean()),
-        "max_jump": float(costs.max()),
-        "n_big_jumps": int(np.sum(costs > p90_cost)),
-    }
-
-
-def permutation_null(sim, order_size, p90_cost, n_perm=1000, seed=0):
-    """Distribution NULLE : ordres aleatoires de meme taille, memes embeddings.
-
-    Aucune relance du modele : on permute uniquement des indices. Le resultat
-    sert a situer l'ordre observe par rapport au hasard (z-score, percentile).
-    """
-    rng = np.random.default_rng(seed)
-    n = sim.shape[0]
-    keys = ("mean_cost", "max_jump", "n_big_jumps")
-    results = {k: np.empty(n_perm) for k in keys}
-    for p in range(n_perm):
-        if order_size == n:
-            order = rng.permutation(n)
-        else:
-            order = rng.choice(n, size=order_size, replace=False)
-        m = path_metrics(order, sim, p90_cost)
-        for k in keys:
-            results[k][p] = m[k]
-    return results
+    return float((1.0 - sim[order[:-1], order[1:]]).mean())
 
 
 def knn_preservation(order, sim, k=5, w=5):
-    """Fraction des k plus proches voisins (embedding) retrouves dans ±w positions."""
+    """Fraction des k plus proches voisins (embedding) retrouves dans +/-w positions."""
     order = np.asarray(order)
     pos_of = {idx: p for p, idx in enumerate(order)}
     total, hits = 0, 0
@@ -558,22 +471,25 @@ def knn_preservation(order, sim, k=5, w=5):
     return hits / total if total else 0.0
 
 
-def spearman_order_correlation(order, sim):
-    """Correlation (distance embedding vs distance de position).
+def permutation_null(sim, order_size, n_perm=1000, seed=0, k=5, w=5):
+    """Distribution NULLE : ordres aleatoires de meme taille, memes embeddings.
 
-    Proche de +1 => les morceaux proches dans l'ordre sont proches en
-    embedding ; proche de 0 => aucun lien ; proche de -1 => l'ordre active
-    eloigne les morceaux similaires (inversion).
+    Aucune relance du modele : on permute uniquement des indices. Le resultat
+    sert a situer l'ordre observe par rapport au hasard (z-score, percentile),
+    pour le cout consecutif ET pour kNN preservation.
     """
-    order = np.asarray(order)
-    nn = len(order)
-    iu = np.triu_indices(nn, k=1)
-    pos_i, pos_j = iu
-    d_pos = (pos_j - pos_i).astype(float)
-    sim_sub = sim[np.ix_(order, order)]
-    d_emb = 1.0 - sim_sub[iu]
-    rho, _ = spearmanr(d_pos, d_emb)
-    return float(rho)
+    rng = np.random.default_rng(seed)
+    n = sim.shape[0]
+    keys = ("mean_cost", "knn_pres")
+    results = {key: np.empty(n_perm) for key in keys}
+    for p in range(n_perm):
+        if order_size == n:
+            order = rng.permutation(n)
+        else:
+            order = rng.choice(n, size=order_size, replace=False)
+        results["mean_cost"][p] = mean_consecutive_cost(order, sim)
+        results["knn_pres"][p] = knn_preservation(order, sim, k=k, w=w)
+    return results
 
 
 # ============================================================
@@ -583,44 +499,21 @@ print("\n=== A. Qualite de la geometrie ===")
 print("Repartition par genre :")
 for g in genres_sorted:
     print(f"  {g:15s}: {(labels == g).sum()} morceaux")
-print(f"Baseline hasard (same-genre) : {chance:.3f}")
+print(f"Baseline hasard : AUC-genre = 0.5, kNN-genre (k=1) ~ {chance:.3f}")
 
-# Baseline 1 : embeddings aleatoires (plancher absolu)
-rng = np.random.default_rng(0)
-rand_emb = rng.standard_normal(embeddings.shape)
-rand_emb /= np.linalg.norm(rand_emb, axis=1, keepdims=True) + 1e-9
-sim_rand = rand_emb @ rand_emb.T
+print("\nkNN-genre (fraction des voisins de meme genre) :")
+for _k in (1, 5):
+    print(f"  k={_k} : {knn_same_genre(labels, sim, k=_k):.3f}")
+print(f"\nAUC-genre : {auc_same_genre(labels, sim):.3f}")
 
-# Baseline 2 : MFCC (timbre grossier, sans apprentissage)
-sim_mfcc = None
-try:
-    mfcc_emb = mfcc_features(WAV_DIR, names)
-    sim_mfcc = mfcc_emb @ mfcc_emb.T
-except Exception as e:
-    print(f"(MFCC indisponible : {e})")
-
-# Tableau comparatif : CLAP vs baselines
-print("\nComparaison des modeles (same-genre kNN | same-artiste lift) :")
-print(f"  {'modele':<12s} {'k=1':>8s} {'k=5':>8s} "
-      f"{'marge i-i':>10s} {'art-lift':>10s}")
-rows = [("CLAP", sim), ("random", sim_rand)]
-if sim_mfcc is not None:
-    rows.append(("MFCC", sim_mfcc))
-for name_m, s in rows:
-    intra, inter, knn = genre_metrics(labels, s)
-    art = artist_lift_intra_genre(s, names, k=5, verbose=False)
-    art_str = f"{art['lift']:.2f}" if art is not None else "n/a"
-    print(f"  {name_m:<12s} {knn[1]:>8.3f} {knn[5]:>8.3f} "
-          f"{intra - inter:>+10.3f} {art_str:>10s}")
-
-# Matrice de confusion (CLAP) : genre reel x genre du + proche voisin
+# Matrice de confusion : genre reel x genre du + proche voisin
 idx = {g: i for i, g in enumerate(genres_sorted)}
 cm = np.zeros((n_genres, n_genres), dtype=int)
 neigh1 = np.argsort(-sim, axis=1)[:, 1]
 for i, g in enumerate(labels):
     cm[idx[g], idx[labels[neigh1[i]]]] += 1
 
-print("\nMatrice de confusion (CLAP, voisin le plus proche) :")
+print("\nMatrice de confusion (voisin le plus proche) :")
 print("  lignes = genre reel, colonnes = genre du plus proche voisin")
 print("  " + " " * 15 + "".join(f"{g[:8]:>9s}" for g in genres_sorted))
 for i, g in enumerate(genres_sorted):
@@ -641,10 +534,11 @@ if _path is None:
 else:
     K_FOR_KNN = 5
     W_FOR_KNN = 5
-    p90_cost = float(np.quantile(1.0 - sim[mask], 0.9))
 
-    obs = path_metrics(_path, sim, p90_cost)
-    null = permutation_null(sim, len(_path), p90_cost, n_perm=1000, seed=0)
+    obs_mean_cost = mean_consecutive_cost(_path, sim)
+    obs_knn = knn_preservation(_path, sim, k=K_FOR_KNN, w=W_FOR_KNN)
+    null = permutation_null(sim, len(_path), n_perm=1000, seed=0,
+                            k=K_FOR_KNN, w=W_FOR_KNN)
 
     def _fmt_lin(label, obs_v, null_v, higher_is_better):
         mu, sd = null_v.mean(), null_v.std() + 1e-12
@@ -656,21 +550,15 @@ else:
               f"null={mu:8.4f}±{sd:.4f}  z={z:+7.2f}  pct={pct:.3f}")
 
     print(f"Ordre evalue : {len(_path)} morceaux sur {n}")
-    # Pour mean_cost et max_jump : plus petit = mieux.
-    _fmt_lin("Cout moyen consecutif",  obs["mean_cost"],  null["mean_cost"],  False)
-    _fmt_lin("Saut max",               obs["max_jump"],   null["max_jump"],   False)
-    _fmt_lin("Nb sauts > P90 global",  obs["n_big_jumps"], null["n_big_jumps"], False)
-
-    knn_pres = knn_preservation(_path, sim, k=K_FOR_KNN, w=W_FOR_KNN)
-    null_knn = 2 * W_FOR_KNN / max(len(_path) - 1, 1)
-    print(f"  {'kNN preservation (k=5,±5)':<28s} obs={knn_pres:8.4f}  "
-          f"null~{null_knn:8.4f}  (fraction > null = bon signe)")
-
-    rho = spearman_order_correlation(_path, sim)
-    print(f"  {'Spearman embedding<->pos':<28s} rho={rho:+7.4f}  "
-          f"(>0 = bon signe ; proche de 0 = aleatoire)")
+    # Cout moyen : plus petit = mieux (l'algo doit battre un ordre aleatoire).
+    _fmt_lin("Cout moyen consecutif", obs_mean_cost, null["mean_cost"], False)
+    # kNN preservation : plus grand = mieux.
+    _fmt_lin(f"kNN preservation (k={K_FOR_KNN},±{W_FOR_KNN})",
+             obs_knn, null["knn_pres"], True)
 
     print("\nLecture :")
-    print("  - z << 0 (mean/max) => l'algo fait mieux qu'un ordre aleatoire.")
-    print("  - pct << 0.5 (mean/max) => l'ordre fait mieux que X% des hasards.")
+    print("  - cout moyen : z << 0 et pct << 0.5 => l'algo fait mieux qu'un")
+    print("    ordre aleatoire (transitions plus fluides).")
+    print("  - kNN preservation : z >> 0 et pct >> 0.5 => l'ordre respecte")
+    print("    mieux les voisinages embedding que le hasard.")
     print("  - Ceci ne mesure PAS 'ce qui te plait' : c'est un garde-fou.")
