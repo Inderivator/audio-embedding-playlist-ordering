@@ -558,3 +558,309 @@ else:
     print("  - kNN preservation : z >> 0 et pct >> 0.5 => l'ordre respecte")
     print("    mieux les voisinages embedding que le hasard.")
     print("  - Ceci ne mesure PAS 'ce qui te plait' : c'est un garde-fou.")
+
+
+# %% Cellule 14 - Enquete 1-NN + visualisation des relations
+# Repond aux questions :
+#   - "voir le 1-NN de chaque morceau"    -> print_1nn()
+#   - "quels sont les 2 City_Pop confondus avec Rock ?" -> print_misclassified_1nn()
+#   - "comment le modele place-t-il les morceaux de meme artiste ?"
+#     -> plot_relations(draw_same_artist=True) + heatmap triee par genre
+#
+# Dependances :
+#   pip install plotly                 # obligatoire pour cette cellule
+#   pip install umap-learn             # optionnel (fallback PCA sinon)
+#
+# Alternative "tout-en-un" (tableau + carte + recherche de similarite) :
+#   pip install renumics-spotlight
+#   cf. snippet en bas de cellule.
+#
+# NB : reimplementation locale de parse_name, pour la rendre
+# independante de la cellule 3.
+
+import re
+from pathlib import Path
+
+import numpy as np
+
+try:
+    import plotly.graph_objects as go
+except ImportError as e:  # pragma: no cover
+    raise ImportError(
+        "Plotly est requis pour cette cellule. Installe-le avec :\n"
+        "  pip install plotly"
+    ) from e
+
+
+def parse_name_local(name):
+    """Identique a parse_name (cellule 3), copie locale pour cellule independante."""
+    genre, titre = name.split("__", 1)
+    return genre, titre
+
+
+def extract_artist(name):
+    """Heuristique : devine l'artiste dans 'genre__Artiste - Titre'.
+
+    Retourne None si le nom ne contient pas de separateur ' - '/'- '/'- '.
+
+    ADAPTE cette fonction si ta convention de nommage differe (ex. prefixe
+    numerique '01 Artiste - Titre', ou 'Artiste_Titre' sans separateur).
+    """
+    _, titre = parse_name_local(name)
+    titre = titre.replace("_", " ").strip()
+    # Enleve un eventuel prefixe de numero ('02 ', '(03) ', '04. ', ...)
+    titre = re.sub(r"^[\(\[]?\d+[\)\]]?[\s.\-–—]+", "", titre)
+    for sep in (" - ", " – ", " — "):
+        if sep in titre:
+            artist = titre.split(sep, 1)[0].strip()
+            return artist or None
+    return None
+
+
+# ------------------------------------------------------------
+# 1) Tableau imprimable : 1-NN (ou top-k) de chaque morceau
+# ------------------------------------------------------------
+def print_1nn(names, sim, top_k=3):
+    """Imprime pour chaque morceau son top-k voisins (genre + artiste).
+
+    Marqueurs :
+      '=' meme genre      '!' genre different
+      'A' meme artiste    ' ' artiste different (ou non devine)
+    """
+    labels = np.array([parse_name_local(nm)[0] for nm in names])
+    artists = np.array([extract_artist(nm) or "" for nm in names])
+    order = np.argsort(-sim, axis=1)  # colonne 0 = self (sim=1)
+
+    print(f"{'#':>3}  {'morceau':45s} -> top-{top_k}")
+    print("-" * 120)
+    for i, nm in enumerate(names):
+        parts = []
+        for j in order[i, 1:top_k + 1]:
+            same_g = "=" if labels[i] == labels[j] else "!"
+            same_a = "A" if artists[j] and artists[i] == artists[j] else " "
+            parts.append(f"{names[j]} (sim={sim[i, j]:.3f} {same_g}{same_a})")
+        print(f"{i:3d}  {nm:45s} -> " + " | ".join(parts))
+    print("\nLegende : = meme genre, ! genre different ; A = meme artiste.")
+
+
+# ------------------------------------------------------------
+# 2) Focus : morceaux dont le 1-NN change de genre
+# ------------------------------------------------------------
+def print_misclassified_1nn(names, sim):
+    """Affiche UNIQUEMENT les morceaux dont le 1-NN est d'un autre genre.
+
+    C'est l'inverse exact des cases hors-diagonale de la matrice de confusion.
+    """
+    labels = np.array([parse_name_local(nm)[0] for nm in names])
+    order = np.argsort(-sim, axis=1)
+
+    print("=== Morceaux dont le 1-NN change de genre ===")
+    flagged = 0
+    for i, nm in enumerate(names):
+        j = order[i, 1]
+        if labels[i] != labels[j]:
+            flagged += 1
+            artists = extract_artist(nm), extract_artist(names[j])
+            same_a = " (MEME ARTISTE)" if artists[0] and artists[0] == artists[1] else ""
+            print(f"  {nm}\n"
+                  f"      -> {names[j]}  (sim={sim[i, j]:.3f}, "
+                  f"{labels[i]} -> {labels[j]}{same_a})")
+    if not flagged:
+        print("  Aucun : tous les 1-NN sont du meme genre.")
+
+
+# ------------------------------------------------------------
+# 3) Reduction 2D (UMAP si dispo, sinon PCA)
+# ------------------------------------------------------------
+def reduce_2d(embeddings, method="umap", seed=0):
+    """Projette en 2D. method='umap' (fallback PCA si umap-learn absent)."""
+    n = len(embeddings)
+    if method == "umap":
+        try:
+            from umap import UMAP
+            return UMAP(
+                n_components=2,
+                n_neighbors=min(15, max(2, n - 1)),
+                min_dist=0.25,
+                metric="cosine",
+                random_state=seed,
+            ).fit_transform(embeddings)
+        except ImportError:
+            print("[info] umap-learn absent -> fallback PCA. "
+                  "pip install umap-learn pour une carte plus lisible.")
+    from sklearn.decomposition import PCA
+    return PCA(n_components=2, random_state=seed).fit_transform(embeddings)
+
+
+# ------------------------------------------------------------
+# 4) Carte interactive Plotly : points + aretes (1-NN, meme artiste)
+# ------------------------------------------------------------
+def plot_relations(names, embeddings, sim,
+                   draw_1nn=True, draw_same_artist=False,
+                   method="umap", save_path=None, show=True):
+    """Carte 2D interactive (HTML-exportable) des relations entre morceaux.
+
+    - Un point par morceau, couleur = genre, hover = genre + artiste.
+    - Aretes grises  : 1-NN de chaque morceau (optionnel).
+    - Aretes rouges  : paires "meme artiste" (optionnel).
+    """
+    labels = np.array([parse_name_local(nm)[0] for nm in names])
+    artists = np.array([extract_artist(nm) or "" for nm in names])
+    xy = reduce_2d(embeddings, method=method)
+
+    palette = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728",
+               "#9467bd", "#8c564b", "#e377c2", "#7f7f7f",
+               "#bcbd22", "#17becf"]
+    genres_sorted = sorted(set(labels))
+    color_of = {g: palette[k % len(palette)] for k, g in enumerate(genres_sorted)}
+
+    fig = go.Figure()
+
+    def _add_edges(pairs, color, width, name):
+        xs, ys = [], []
+        for i, j in pairs:
+            xs += [xy[i, 0], xy[j, 0], None]
+            ys += [xy[i, 1], xy[j, 1], None]
+        if xs:
+            fig.add_trace(go.Scatter(
+                x=xs, y=ys, mode="lines",
+                line=dict(color=color, width=width),
+                hoverinfo="skip", showlegend=True, name=name))
+
+    # Aretes 1-NN
+    if draw_1nn:
+        nn1 = np.argsort(-sim, axis=1)[:, 1]
+        _add_edges([(i, int(nn1[i])) for i in range(len(names))],
+                   "rgba(120,120,120,0.35)", 1, "1-NN")
+
+    # Aretes meme artiste (chaines consecutives dans l'ordre alphabetique)
+    if draw_same_artist:
+        by_artist = {}
+        for i, a in enumerate(artists):
+            if a:
+                by_artist.setdefault(a, []).append(i)
+        pairs = []
+        for idxs in by_artist.values():
+            pairs.extend(zip(idxs[:-1], idxs[1:]))
+        _add_edges(pairs, "rgba(214,39,40,0.55)", 2, "meme artiste")
+
+    # Points
+    for g in genres_sorted:
+        mask = labels == g
+        idxs = np.where(mask)[0]
+        hover = [
+            f"<b>{names[i]}</b><br>"
+            f"genre : {labels[i]}<br>"
+            f"artiste : {artists[i] or '?'}"
+            for i in idxs
+        ]
+        fig.add_trace(go.Scatter(
+            x=xy[mask, 0], y=xy[mask, 1],
+            mode="markers",
+            marker=dict(size=11, color=color_of[g],
+                        line=dict(width=1, color="white")),
+            name=g, text=hover,
+            hovertemplate="%{text}<extra></extra>"))
+
+    fig.update_layout(
+        title=f"Relations entre morceaux ({method.upper()} 2D)",
+        template="plotly_white",
+        legend_title_text="Genre / relations",
+        width=1050, height=800,
+        xaxis=dict(visible=False), yaxis=dict(visible=False),
+    )
+
+    if save_path:
+        outp = Path(save_path)
+        outp.parent.mkdir(parents=True, exist_ok=True)
+        fig.write_html(str(outp))
+        print(f"Figure sauvegardee : {outp}")
+    if show:
+        fig.show()
+    return fig
+
+
+# ------------------------------------------------------------
+# 5) Heatmap de similarite triee par genre (blocs = clusters)
+# ------------------------------------------------------------
+def plot_similarity_heatmap(names, sim, sort_by="genre", show=True):
+    """Heatmap de similarite cosinus ; si sort_by='genre', blocs par genre."""
+    labels = np.array([parse_name_local(nm)[0] for nm in names])
+    perm = (np.argsort(labels, kind="stable")
+            if sort_by == "genre" else np.arange(len(names)))
+    S = sim[np.ix_(perm, perm)]
+    names_sorted = [names[i] for i in perm]
+
+    fig = go.Figure(go.Heatmap(
+        z=S, x=names_sorted, y=names_sorted,
+        colorscale="Viridis",
+        zmin=float(np.min(S)), zmax=float(np.max(S)),
+        hovertemplate="%{x} <-> %{y}<br>sim = %{z:.3f}<extra></extra>",
+    ))
+    fig.update_layout(
+        title=f"Similarite cosinus (triee par {sort_by})",
+        template="plotly_white",
+        width=1000, height=950,
+        xaxis=dict(tickangle=-90, tickfont=dict(size=8)),
+        yaxis=dict(autorange="reversed", tickfont=dict(size=8)),
+    )
+    if show:
+        fig.show()
+    return fig
+
+
+# ------------------------------------------------------------
+# 6) Execution
+# ------------------------------------------------------------
+# On utilise l'etat produit par les cellules precedentes (names, embeddings, sim).
+try:
+    sim
+except NameError:
+    sim = embeddings @ embeddings.T
+
+print_1nn(names, sim, top_k=3)
+print()
+print_misclassified_1nn(names, sim)
+
+# Carte des relations.
+# Mets draw_same_artist=True si tes noms de fichiers contiennent 'Artiste - Titre'
+# (sinon la fonction extract_artist renvoie None partout et les aretes
+#  "meme artiste" seront vides).
+plot_relations(
+    names, embeddings, sim,
+    draw_1nn=True,
+    draw_same_artist=False,     # <-- passe a True si artistes extractibles
+    method="umap",
+    save_path="data/figures/relations_1nn.html",
+)
+
+# Heatmap de similarite triee par genre (equivalent visuel de la matrice
+# de confusion, mais avec le detail de CHAQUE paire).
+plot_similarity_heatmap(names, sim, sort_by="genre")
+
+# ============================================================
+# BONUS - Solution "tout-en-un" : renumics-spotlight
+# ============================================================
+# Ouvrir une vraie interface (tableau filtrable + carte UMAP + recherche
+# de similarite) sans code d'affichage custom :
+#
+#   pip install renumics-spotlight
+#
+#   import pandas as pd
+#   from renumics import spotlight
+#   df = pd.DataFrame({
+#       "name": names,
+#       "genre": labels,                 # depuis cellule 13
+#       "artist": [extract_artist(n) or "" for n in names],
+#       "embedding": list(embeddings),
+#   })
+#   spotlight.show(df)   # <-- ouvre un onglet navigateur
+#
+# Sur cette interface, tu peux :
+#   - filtrer par genre / artiste,
+#   - cliquer sur un morceau pour voir ses plus proches voisins directement,
+#   - verifier visuellement si les morceaux d'un meme artiste se regroupent.
+#
+# Autre alternative "tout-en-un" si TensorBoard est deja installe :
+#   sauvegarder embeddings.tsv + metadata.tsv, puis
+#   `tensorboard --logdir=logs` -> onglet "Projector".
