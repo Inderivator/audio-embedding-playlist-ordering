@@ -562,12 +562,19 @@ else:
 
 # %% Cellule 14 - Outil interactif : voisinage top-k + heatmap globale
 # Deux vues pour explorer le modele :
+#   - heatmap : similarite cosinus triee par genre, valeurs exactes partout.
+#               Vue globale, non spatiale, non deformee.
 #   - widget  : radial plot des k plus proches voisins d'une musique choisie.
 #               Rayon = 1 - similarite -> distances EXACTES a la reference.
 #               Les ANGLES sont arbitraires : ne rien en deduire sur la
 #               proximite entre deux voisins (seul le rayon compte).
-#   - heatmap : similarite cosinus triee par genre, valeurs exactes partout.
-#               Vue globale, non spatiale, non deformee.
+#
+# Note d'implementation : le radial plot utilise un FigureWidget (widget
+# ipywidgets) mis a jour EN PLACE a chaque changement de selection. On ne
+# recree donc jamais une nouvelle figure : impossible d'accumuler des graphes
+# dans la sortie de cellule (ce qui repoussait le menu deroulant vers le bas).
+# `fig.show()` et meme `display(fig)` dans un widgets.Output ne donnaient pas
+# ce comportement de facon fiable selon le renderer Plotly.
 
 import ipywidgets as widgets
 from IPython.display import display
@@ -578,69 +585,6 @@ except ImportError as e:
     raise ImportError(
         "Plotly est requis pour cette cellule :\n  pip install plotly"
     ) from e
-
-
-def plot_radial(names, sim, query, k=15):
-    """Radial plot : reference au centre, k voisins a rayon = 1 - sim."""
-    i = find_track(query, names)
-    labels = np.array([parse_name(nm)[0] for nm in names])
-    # np.array(...) indispensable : avec une liste Python, order[mask] (ou mask
-    # est un tableau de bool numpy) leve "only integer scalar arrays can be
-    # converted to a scalar index".
-    order = np.array([j for j in np.argsort(-sim[i]) if j != i][:k], dtype=int)
-
-    angles = np.pi / 2 - np.linspace(0, 2 * np.pi, len(order), endpoint=False)
-    rs = 1.0 - sim[i, order]
-    xs, ys = rs * np.cos(angles), rs * np.sin(angles)
-
-    palette = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728",
-               "#9467bd", "#8c564b", "#e377c2", "#7f7f7f"]
-    genres = sorted(set(labels[order]))
-    color = {g: palette[k % len(palette)] for k, g in enumerate(genres)}
-
-    fig = go.Figure()
-
-    # Cercles guides : sim = 0.2, 0.4, 0.6, 0.8
-    for s in (0.2, 0.4, 0.6, 0.8):
-        r = 1.0 - s
-        th = np.linspace(0, 2 * np.pi, 128)
-        fig.add_trace(go.Scatter(
-            x=r * np.cos(th), y=r * np.sin(th), mode="lines",
-            line=dict(color="lightgray", width=0.6, dash="dot"),
-            hoverinfo="skip", showlegend=False))
-        fig.add_trace(go.Scatter(
-            x=[0], y=[r], mode="text", text=[f"sim={s:.1f}"],
-            textposition="middle right", textfont=dict(size=9, color="gray"),
-            hoverinfo="skip", showlegend=False))
-
-    # Reference
-    fig.add_trace(go.Scatter(
-        x=[0], y=[0], mode="markers",
-        marker=dict(size=18, color="black", symbol="star"),
-        name="RÉFÉRENCE",
-        hovertemplate=f"<b>{names[i]}</b><extra></extra>"))
-
-    # Voisins colores par genre
-    for g in genres:
-        mask = labels[order] == g
-        sel = order[mask]                       # indices globaux des voisins du genre g
-        fig.add_trace(go.Scatter(
-            x=xs[mask], y=ys[mask], mode="markers",
-            marker=dict(size=12, color=color[g],
-                        line=dict(width=1, color="white")),
-            name=g,
-            text=[parse_name(names[o])[1] for o in sel],
-            customdata=sim[i, sel],
-            hovertemplate="<b>%{text}</b><br>sim = %{customdata:.3f}<extra></extra>"))
-
-    fig.update_layout(
-        title=(f"Voisins de <b>{names[i]}</b><br>"
-               "<sup>rayon = 1 − similarité (fidèle à la distance à la référence)</sup>"),
-        template="plotly_white",
-        xaxis=dict(visible=False, scaleanchor="y", scaleratio=1),
-        yaxis=dict(visible=False),
-        width=850, height=850)
-    display(fig)
 
 
 def plot_heatmap(names, sim):
@@ -662,25 +606,94 @@ def plot_heatmap(names, sim):
     fig.show()
 
 
+def _build_radial(names, sim, query, k=15):
+    """Construit (traces, layout) pour le radial plot d'un morceau reference."""
+    i = find_track(query, names)
+    labels = np.array([parse_name(nm)[0] for nm in names])
+    # np.array(...) indispensable : avec une liste Python, order[mask] (ou mask
+    # est un tableau de bool numpy) leve "only integer scalar arrays can be
+    # converted to a scalar index".
+    order = np.array([j for j in np.argsort(-sim[i]) if j != i][:k], dtype=int)
+
+    angles = np.pi / 2 - np.linspace(0, 2 * np.pi, len(order), endpoint=False)
+    rs = 1.0 - sim[i, order]
+    xs, ys = rs * np.cos(angles), rs * np.sin(angles)
+
+    palette = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728",
+               "#9467bd", "#8c564b", "#e377c2", "#7f7f7f"]
+    genres = sorted(set(labels[order]))
+    color = {g: palette[gi % len(palette)] for gi, g in enumerate(genres)}
+
+    traces = []
+
+    # Cercles guides : sim = 0.2, 0.4, 0.6, 0.8
+    for s in (0.2, 0.4, 0.6, 0.8):
+        r = 1.0 - s
+        th = np.linspace(0, 2 * np.pi, 128)
+        traces.append(go.Scatter(
+            x=r * np.cos(th), y=r * np.sin(th), mode="lines",
+            line=dict(color="lightgray", width=0.6, dash="dot"),
+            hoverinfo="skip", showlegend=False))
+        traces.append(go.Scatter(
+            x=[0], y=[r], mode="text", text=[f"sim={s:.1f}"],
+            textposition="middle right", textfont=dict(size=9, color="gray"),
+            hoverinfo="skip", showlegend=False))
+
+    # Reference
+    traces.append(go.Scatter(
+        x=[0], y=[0], mode="markers",
+        marker=dict(size=18, color="black", symbol="star"),
+        name="RÉFÉRENCE",
+        hovertemplate=f"<b>{names[i]}</b><extra></extra>"))
+
+    # Voisins colores par genre
+    for g in genres:
+        mask = labels[order] == g
+        sel = order[mask]                       # indices globaux des voisins du genre g
+        traces.append(go.Scatter(
+            x=xs[mask], y=ys[mask], mode="markers",
+            marker=dict(size=12, color=color[g],
+                        line=dict(width=1, color="white")),
+            name=g,
+            text=[parse_name(names[o])[1] for o in sel],
+            customdata=sim[i, sel],
+            hovertemplate="<b>%{text}</b><br>sim = %{customdata:.3f}<extra></extra>"))
+
+    layout = go.Layout(
+        title=(f"Voisins de <b>{names[i]}</b><br>"
+               "<sup>rayon = 1 − similarité (fidèle à la distance à la référence)</sup>"),
+        template="plotly_white",
+        xaxis=dict(visible=False, scaleanchor="y", scaleratio=1),
+        yaxis=dict(visible=False),
+        width=850, height=850)
+    return traces, layout
+
+
 def neighbors_widget(names, sim, k0=15):
-    """Menu deroulant + slider : un choix -> graphe des k voisins."""
+    """Menu deroulant + slider : un choix -> mise a jour d'UNE SEULE figure.
+
+    Le FigureWidget est cree une seule fois puis modifie en place (traces et
+    layout) a chaque rendu : aucune nouvelle sortie n'est emise dans la
+    cellule, donc pas d'empilement de graphes.
+    """
     w_song = widgets.Dropdown(
         options=names, value=names[0],
         description="Référence :", layout=widgets.Layout(width="650px"))
     w_k = widgets.IntSlider(
         value=k0, min=3, max=min(40, len(names) - 1),
         description="Top k :", continuous_update=False)
-    out = widgets.Output()
+
+    fig = go.FigureWidget()   # figure unique, mise a jour en place
 
     def render(*_):
-        with out:
-            out.clear_output(wait=True)
-            plot_radial(names, sim, w_song.value, w_k.value)
+        traces, layout = _build_radial(names, sim, w_song.value, w_k.value)
+        fig.data = tuple(traces)   # remplace les traces existantes
+        fig.layout = layout        # remplace le layout (titre inclus)
 
     w_song.observe(render, names="value")
     w_k.observe(render, names="value")
-    display(widgets.VBox([w_song, w_k, out]))
     render()
+    display(widgets.VBox([w_song, w_k, fig]))
 
 
 # --- Execution ---
@@ -689,7 +702,7 @@ try:
 except NameError:
     sim = embeddings @ embeddings.T
 
-neighbors_widget(names, sim, k0=15)
-plot_heatmap(names, sim)
+plot_heatmap(names, sim)              # 1) heatmap globale d'abord
+neighbors_widget(names, sim, k0=15)   # 2) puis le widget des voisins
 
 # %%
