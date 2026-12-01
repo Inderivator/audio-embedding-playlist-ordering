@@ -640,7 +640,7 @@ def plot_radial(names, sim, query, k=15):
         xaxis=dict(visible=False, scaleanchor="y", scaleratio=1),
         yaxis=dict(visible=False),
         width=850, height=850)
-    fig.show()
+    display(fig)
 
 
 def plot_heatmap(names, sim):
@@ -691,3 +691,5 @@ except NameError:
 
 neighbors_widget(names, sim, k0=15)
 plot_heatmap(names, sim)
+
+# %%
