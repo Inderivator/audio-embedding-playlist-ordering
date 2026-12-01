@@ -402,10 +402,6 @@ else:
 #        aleatoires de meme taille -> z-score et percentile. C'est le juge
 #        honnete de "l'algo fait mieux que le hasard".
 #    (Spearman supprime : redondant avec le cout consecutif et kNN preservation.)
-#
-# Rappel : (A) valide une tache GROSSIERE (classer des genres), (B) mesure la
-# FLUIDITE de l'ordre. Ni l'une ni l'autre ne mesure "ce qui te plait" : le
-# jugement final reste l'ecoute (idealement avec ~20 paires annotees a la main).
 
 sim = embeddings @ embeddings.T
 n = len(names)
