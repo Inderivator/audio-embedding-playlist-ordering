@@ -584,7 +584,10 @@ def plot_radial(names, sim, query, k=15):
     """Radial plot : reference au centre, k voisins a rayon = 1 - sim."""
     i = find_track(query, names)
     labels = np.array([parse_name(nm)[0] for nm in names])
-    order = [j for j in np.argsort(-sim[i]) if j != i][:k]
+    # np.array(...) indispensable : avec une liste Python, order[mask] (ou mask
+    # est un tableau de bool numpy) leve "only integer scalar arrays can be
+    # converted to a scalar index".
+    order = np.array([j for j in np.argsort(-sim[i]) if j != i][:k], dtype=int)
 
     angles = np.pi / 2 - np.linspace(0, 2 * np.pi, len(order), endpoint=False)
     rs = 1.0 - sim[i, order]
@@ -620,13 +623,14 @@ def plot_radial(names, sim, query, k=15):
     # Voisins colores par genre
     for g in genres:
         mask = labels[order] == g
+        sel = order[mask]                       # indices globaux des voisins du genre g
         fig.add_trace(go.Scatter(
             x=xs[mask], y=ys[mask], mode="markers",
             marker=dict(size=12, color=color[g],
                         line=dict(width=1, color="white")),
             name=g,
-            text=[parse_name(names[o])[1] for o, m in zip(order, mask) if m],
-            customdata=sim[i, order[mask]],
+            text=[parse_name(names[o])[1] for o in sel],
+            customdata=sim[i, sel],
             hovertemplate="<b>%{text}</b><br>sim = %{customdata:.3f}<extra></extra>"))
 
     fig.update_layout(
