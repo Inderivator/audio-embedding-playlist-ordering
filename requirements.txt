@@ -16,11 +16,11 @@
 torch>=2.2
 
 # --- Embeddings audio (CLAP, MERT, MuQ) ---
-# transformers>=4.40 suffit pour les trois familles : les poids HuggingFace
-# sont telecharges au premier lancement puis mis en cache dans
-# ~/.cache/huggingface (un seul telechargement par modele).
-# MuQ est charge avec `trust_remote_code=True` (code custom sur le Hub).
-transformers>=4.40
+# transformers>=4.44 est recommande : le code custom de MuQ
+# (trust_remote_code=True) est plus fiable sur les versions recentes.
+# Les poids HuggingFace sont telecharges au premier lancement puis mis en
+# cache dans ~/.cache/huggingface (un seul telechargement par modele).
+transformers>=4.44
 
 # --- Traitement audio ---
 librosa>=0.10.2
@@ -37,6 +37,13 @@ soundfile>=0.12.1
 # --- numpy < 2 obligatoire pour la compatibilite pychorus ---
 numpy<2
 
+# --- MuQ : fallback optionnel ---
+# Si `AutoModel.from_pretrained("OpenMuQ/MuQ-large-msd-iter",
+# trust_remote_code=True)` echoue ("Unrecognized model ... Should have a
+# `model_type` key"), installer le paquet officiel :
+#   pip install muq
+# `model_zoo._load_muq()` l'utilise automatiquement en dernier recours.
+
 # --- MusicFM (OPTIONNEL : modele "musicfm" du benchmark) ---
 # ATTENTION : MusicFM n'est PAS installable via pip. Le depot officiel
 #   https://github.com/minzwon/musicfm
@@ -46,12 +53,12 @@ numpy<2
 #   "does not appear to be a Python project: neither 'setup.py' nor
 #    'pyproject.toml' found"
 #
-# Installation manuelle a faire une seule fois, depuis la racine du projet :
+# `model_zoo._import_musicfm()` tente desormais un CLONE AUTOMATIQUE dans
+#   third_party/musicfm
+# puis ajoute le dossier au sys.path et installe `einops` tout seul.
+# Pour le faire a la main :
 #   git clone https://github.com/minzwon/musicfm.git third_party/musicfm
-#   pip install -r third_party/musicfm/requirements.txt   # si le fichier existe
-#   pip install einops torchaudio                        # sinon
-#
-# `model_zoo._import_musicfm()` ajoute ensuite `third_party/musicfm` au
-# sys.path tout seul : aucun PYTHONPATH a configurer, rien a mettre ici.
+#   pip install einops                       # dependance Python (sans risque)
+#   pip install torchaudio                   # doit MATCHER ta version de torch
 # Sans ce clone, seul le modele "musicfm" echoue : le benchmark continue
 # avec les autres (l'erreur est capturee modele par modele).

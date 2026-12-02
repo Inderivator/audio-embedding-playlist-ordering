@@ -28,11 +28,11 @@
 #   - musicfm           : minzwon/MusicFM  (paquet `musicfm`) (1024d, 24k, 30s)
 #
 # MusicFM n'est PAS pip-installable (pas de setup.py/pyproject.toml dans le
-# depot). Installation :
+# depot). `_import_musicfm` tente un CLONE AUTOMATIQUE dans third_party/musicfm
+# puis ajoute le dossier au sys.path. Pour le faire a la main :
 #     git clone https://github.com/minzwon/musicfm.git third_party/musicfm
-#     pip install -r third_party/musicfm/requirements.txt   # si present
-#     pip install einops torchaudio                        # sinon
-# `_import_musicfm` ci-dessous retrouve tout seul third_party/musicfm.
+#     pip install einops                                   # dependance Python
+#     # torchaudio doit correspondre a ta version de torch
 #
 # Cache disque des embeddings :
 #     data/embeddings/<model>/<playlist_tag>/<embed_cfg>/embeddings.npy
@@ -128,12 +128,11 @@ def _load_clap(model_id):
 
 
 def _load_hf_auto(model_id):
-    """Chargement generique transformers (MERT, MuQ) via `AutoModel`.
+    """Chargement generique transformers (MERT) via `AutoModel`.
 
-    Convient a tout modele qui expose `hidden_states` et un
-    `Wav2Vec2FeatureExtractor` (ou equivalent) : MERT-v1-*, MuQ-large-*.
-    `trust_remote_code=True` est requis pour MuQ (code custom sur le Hub) et ne
-    gene pas MERT.
+    Convient a tout modele qui expose `hidden_states` (ou `last_hidden_state`)
+    et un `Wav2Vec2FeatureExtractor` (ou equivalent).
+    `trust_remote_code=True` est requis pour les modeles custom du Hub.
     """
     from transformers import AutoModel, Wav2Vec2FeatureExtractor
 
@@ -145,6 +144,95 @@ def _load_hf_auto(model_id):
     processor = Wav2Vec2FeatureExtractor.from_pretrained(
         model_id, trust_remote_code=True
     )
+    return {"model": model, "processor": processor}
+
+
+def _load_via_auto_map(model_id):
+    """Charge un modele custom en lisant directement son `auto_map` (MuQ).
+
+    `AutoModel.from_pretrained` echoue parfois ("Unrecognized model ... Should
+    have a `model_type` key") quand le `config.json` expose la classe modele
+    sous une cle differente de `AutoModel` (ex. `AutoModelForAudioXVector`).
+    On inspecte alors toutes les cles `AutoModel*` et on instancie la premiere
+    qui fonctionne.
+    """
+    from transformers import AutoConfig
+    from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+    config = AutoConfig.from_pretrained(model_id, trust_remote_code=True)
+    auto_map = getattr(config, "auto_map", None) or {}
+    keys = [k for k in auto_map if str(k).startswith("AutoModel")]
+    if "AutoModel" in keys:
+        keys = ["AutoModel"] + [k for k in keys if k != "AutoModel"]
+
+    errors = []
+    for key in keys:
+        try:
+            cls = get_class_from_dynamic_module(auto_map[key], model_id)
+            return cls.from_pretrained(model_id)
+        except Exception as e:  # on tente la cle suivante
+            errors.append(f"{key}: {e!r}")
+    detail = "\n".join(errors) if errors else f"auto_map = {list(auto_map)}"
+    raise RuntimeError(
+        f"Aucune classe modele exploitable via auto_map pour {model_id}:\n{detail}"
+    )
+
+
+def _load_muq(model_id):
+    """MuQ : plusieurs strategies de chargement, du plus officiel au fallback.
+
+    1. `AutoModel.from_pretrained(..., trust_remote_code=True)` (voie doc).
+    2. `auto_map` inspecte manuellement (corrige "Unrecognized model ...").
+    3. paquet officiel `muq` (`pip install muq`) en dernier recours.
+    """
+    from transformers import Wav2Vec2FeatureExtractor
+
+    model = None
+    errors = []
+
+    try:
+        from transformers import AutoModel
+
+        model = AutoModel.from_pretrained(model_id, trust_remote_code=True)
+    except Exception as e:
+        errors.append(f"AutoModel: {e!r}")
+
+    if model is None:
+        try:
+            model = _load_via_auto_map(model_id)
+        except Exception as e:
+            errors.append(f"auto_map: {e!r}")
+
+    if model is None:
+        try:
+            from muq import MuQ  # paquet officiel (pip install muq)
+
+            model = MuQ.from_pretrained(model_id)
+        except Exception as e:
+            errors.append(f"paquet muq: {e!r}")
+
+    if model is None:
+        detail = "\n".join(f"  - {e}" for e in errors)
+        raise RuntimeError(
+            f"Impossible de charger MuQ ({model_id}). Tentatives :\n{detail}\n"
+            "Correctifs possibles :\n"
+            "  1) pip install -U 'transformers>=4.44'  (le code custom MuQ "
+            "necessite souvent une version recente)\n"
+            "  2) pip install muq                      (paquet officiel, "
+            "utilise en dernier recours)\n"
+            "  3) verifier l'acces au repo HuggingFace "
+            "(modele parfois 'gated')."
+        )
+
+    model = model.to(_device()).eval()
+    try:
+        processor = Wav2Vec2FeatureExtractor.from_pretrained(
+            model_id, trust_remote_code=True)
+    except Exception:
+        from transformers import AutoProcessor
+
+        processor = AutoProcessor.from_pretrained(
+            model_id, trust_remote_code=True)
     return {"model": model, "processor": processor}
 
 
@@ -171,28 +259,82 @@ def _musicfm_candidates():
     return out
 
 
+def _clone_musicfm():
+    """Clone automatiquement https://github.com/minzwon/musicfm.
+
+    Le depot n'a ni setup.py ni pyproject.toml : `pip install git+...` ne peut
+    pas fonctionner. On clone donc dans `third_party/musicfm` (a la racine du
+    projet) puis on installe la dependance Python `einops` (sans risque pour
+    l'environnement). `torchaudio`, s'il manque, doit etre installe a la main
+    pour CORRESPONDRE a la version de torch : on ne le force pas ici.
+    """
+    import subprocess
+
+    try:
+        project_root = Path(__file__).resolve().parent.parent
+    except NameError:
+        project_root = Path.cwd()
+    target = project_root / "third_party" / "musicfm"
+
+    if target.is_dir():
+        return target
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    print(f"MusicFM introuvable : clone automatique dans {target} ...")
+    try:
+        subprocess.run(
+            ["git", "clone", "--depth", "1",
+             "https://github.com/minzwon/musicfm.git", str(target)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+    except Exception as e:  # git absent, pas de reseau, etc.
+        print(f"  -> echec du clone automatique : {e}")
+        return None
+
+    # `einops` est une pure dependance Python, sans impact sur torch/numpy.
+    try:
+        subprocess.run(
+            [sys.executable, "-m", "pip", "install", "einops"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        print("  -> dependance 'einops' installee.")
+    except Exception as e:
+        print(f"  -> installation de 'einops' impossible ({e}) ; "
+              "installe-la a la main si l'import MusicFM echoue.")
+    return target
+
+
 def _import_musicfm():
     """Importe `MusicFM25Hz` depuis le paquet `musicfm`.
 
     Le depot n'a ni setup.py ni pyproject.toml : `pip install git+...` echoue.
-    On gere donc deux cas :
+    On gere donc trois cas :
       1. le paquet est deja importable (installe a la main / copie dans
          site-packages) ;
       2. un clone local existe (`third_party/musicfm` ou `musicfm/`) : on
-         l'ajoute au sys.path puis on reessaie.
-    Si aucune solution ne marche, on remonte l'erreur d'import RELLE (qui dit
-    par exemple qu'`einops` manque) en plus des instructions de clone.
+         l'ajoute au sys.path puis on reessaie ;
+      3. aucun clone : on tente un CLONE AUTOMATIQUE dans third_party/musicfm.
+    Si rien ne marche, on remonte l'erreur d'import RELLE (qui dit par exemple
+    qu'`einops` ou `torchaudio` manque) en plus des instructions.
     """
+    candidates = list(_musicfm_candidates())
+    if not candidates:
+        cloned = _clone_musicfm()
+        if cloned is not None:
+            candidates = [cloned]
+
     last_err = None
-    for cand in [None, *_musicfm_candidates()]:
+    for cand in [None, *candidates]:
         if cand is not None and str(cand) not in sys.path:
             sys.path.insert(0, str(cand))
         try:
             mod = importlib.import_module("musicfm.model.musicfm_25hz")
             return mod.MusicFM25Hz
-        except ImportError as e:
-            last_err = e
-        except ModuleNotFoundError as e:
+        except (ImportError, ModuleNotFoundError) as e:
             last_err = e
 
     raise ImportError(
@@ -200,9 +342,10 @@ def _import_musicfm():
         "`pip install git+https://github.com/minzwon/musicfm.git` ne peut pas "
         "fonctionner (ni setup.py ni pyproject.toml). Fais :\n"
         "    git clone https://github.com/minzwon/musicfm.git third_party/musicfm\n"
-        "    pip install -r third_party/musicfm/requirements.txt   # si present\n"
-        "    pip install einops torchaudio                        # sinon\n"
-        "model_zoo ajoutera `third_party/musicfm` au sys.path tout seul.\n"
+        "    pip install einops                     # dependance Python\n"
+        "    pip install torchaudio                 # doit MATCHER ta version de torch\n"
+        "model_zoo tente deja un clone automatique dans third_party/musicfm et "
+        "ajoute le dossier au sys.path tout seul.\n"
         f"Cause du dernier echec d'import : {last_err!r}"
     ) from last_err
 
@@ -231,7 +374,7 @@ _LOADERS = {
     "larger_clap_music": _load_clap,
     "mert_95m": _load_hf_auto,
     "mert_330m": _load_hf_auto,
-    "muq_large": _load_hf_auto,
+    "muq_large": _load_muq,
     "musicfm": _load_musicfm,
 }
 
@@ -311,9 +454,13 @@ def _embed_clap(handle, path, cfg):
 
 
 def _embed_hidden_states(handle, path, cfg, pad):
-    """Pattern generique : waveform -> processor -> hidden_states[-1] -> mean.
+    """Pattern generique : waveform -> processor -> hidden_states[layer] -> mean.
 
     Utilise par MERT (pad=False) et MuQ (pad=True, fenetre 30 s).
+
+    Certains forwards custom (MERT, MuQ) n'honorent PAS `output_hidden_states`
+    et renvoient `hidden_states=None` ; on retombe alors sur `last_hidden_state`
+    (identique a `hidden_states[-1]`, donc au comportement de `layer=-1`).
     """
     sr = int(cfg["sr"])
     chunk_len = int(cfg["chunk_sec"] * sr)
@@ -327,9 +474,26 @@ def _embed_hidden_states(handle, path, cfg, pad):
         inputs = processor(c, sampling_rate=sr,
                            return_tensors="pt").to(device)
         with torch.no_grad():
-            out = model(**inputs, output_hidden_states=True)
-        hidden = out.hidden_states[layer]          # (1, T, D)
-        embs.append(hidden.mean(dim=1).cpu().numpy()[0])
+            try:
+                out = model(**inputs, output_hidden_states=True)
+            except TypeError:
+                # forward custom qui n'accepte pas l'argument explicite.
+                out = model(**inputs)
+
+        hidden_states = getattr(out, "hidden_states", None)
+        if hidden_states is not None:
+            vec = hidden_states[layer]             # (1, T, D)
+        else:
+            vec = getattr(out, "last_hidden_state", None)
+            if vec is None:
+                raise TypeError(
+                    f"Sortie de modele {type(out)} sans `hidden_states` ni "
+                    "`last_hidden_state` : embedding impossible."
+                )
+            if layer not in (-1, None):
+                print(f"  [warn] hidden_states indisponible pour ce modele ; "
+                      f"layer {layer} ignore -> last_hidden_state.")
+        embs.append(vec.mean(dim=1).cpu().numpy()[0])
     return np.mean(embs, axis=0)
 
 
