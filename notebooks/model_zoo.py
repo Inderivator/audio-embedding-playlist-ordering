@@ -13,6 +13,14 @@
 # `from_pretrained` et est mis en cache dans ~/.cache/huggingface par la lib.
 # Un seul telechargement par modele, donc : rien a ecrire pour ca.
 #
+# Modeles supportes (voir `MODELS` ci-dessous) :
+#   - clap              : laion/clap-htsat-unfused           (512d, 48k, 10s)
+#   - larger_clap_music : laion/larger_clap_music            (512d, 48k, 10s)
+#   - mert_95m          : m-a-p/MERT-v1-95M                  (768d, 24k, 10s)
+#   - mert_330m         : m-a-p/MERT-v1-330M                 (1024d, 24k, 10s)
+#   - muq_large         : OpenMuQ/MuQ-large-msd-iter         (1024d, 24k, 30s)
+#   - musicfm           : minzwon/MusicFM  (paquet `musicfm`) (1024d, 24k, 30s)
+#
 # Cache disque des embeddings :
 #     data/embeddings/<model>/<playlist_tag>/<embed_cfg>/embeddings.npy
 #     data/embeddings/<model>/<playlist_tag>/<embed_cfg>/names.npy
@@ -20,10 +28,13 @@
 #
 # `embed_cfg` encode UNIQUEMENT ce qui change les embeddings (sr, chunk_sec,
 # pooling, layer). Changer k/w/seuil de metrique ne touche donc pas ce cache.
+# `EMBED_VERSION` sert a invalider le cache quand la LOGIQUE d'embedding change
+# sans que `embed_cfg` change (ex. correction du decoupage des morceaux longs).
 
 # %% Cellule 1 - Imports
 from __future__ import annotations
 
+import gc
 import json
 import time
 from pathlib import Path
@@ -33,22 +44,50 @@ import numpy as np
 import torch
 
 EMBED_ROOT = Path("data/embeddings")
+EMBED_VERSION = 2  # incrementer pour invalider le cache apres changement de logique
 
 
 # %% Cellule 2 - Registre des modeles
 # Ajouter ici toute nouvelle variante. `embed_cfg` sert de cle de cache :
 # deux modeles ne partagent jamais leur cache, et un changement de `embed_cfg`
 # (ou de `model_id`) invalide automatiquement l'ancien.
+#
+# Notes :
+# - `sr` : taux d'echantillonnage attendu par le modele (librosa resample a la volee
+#   depuis le WAV 48k mono produit par data_prep).
+# - `chunk_sec` : fenetre de decoupage en secondes. 30s est FIXE pour MuQ et
+#   MusicFM (entrainnement a 30s) ; 10s est la fenetre native de CLAP/MERT.
+# - `layer` : couche cachee a utiliser (-1 = derniere, MuQ/MusicFM = ~10).
 MODELS = {
     "clap": {
         "model_id": "laion/clap-htsat-unfused",
         "embed_cfg": {"sr": 48000, "chunk_sec": 10.0, "pool": "mean"},
         "dim": 512,
     },
-    "mert": {
+    "larger_clap_music": {
+        "model_id": "laion/larger_clap_music",
+        "embed_cfg": {"sr": 48000, "chunk_sec": 10.0, "pool": "mean"},
+        "dim": 512,
+    },
+    "mert_95m": {
         "model_id": "m-a-p/MERT-v1-95M",
         "embed_cfg": {"sr": 24000, "chunk_sec": 10.0, "layer": -1, "pool": "mean"},
         "dim": 768,
+    },
+    "mert_330m": {
+        "model_id": "m-a-p/MERT-v1-330M",
+        "embed_cfg": {"sr": 24000, "chunk_sec": 10.0, "layer": -1, "pool": "mean"},
+        "dim": 1024,
+    },
+    "muq_large": {
+        "model_id": "OpenMuQ/MuQ-large-msd-iter",
+        "embed_cfg": {"sr": 24000, "chunk_sec": 30.0, "layer": -1, "pool": "mean"},
+        "dim": 1024,
+    },
+    "musicfm": {
+        "model_id": "minzwon/MusicFM",
+        "embed_cfg": {"sr": 24000, "chunk_sec": 30.0, "layer": 10, "pool": "mean"},
+        "dim": 1024,
     },
 }
 
@@ -73,7 +112,14 @@ def _load_clap(model_id):
     return {"model": model, "processor": processor}
 
 
-def _load_mert(model_id):
+def _load_hf_auto(model_id):
+    """Chargement generique transformers (MERT, MuQ) via `AutoModel`.
+
+    Convient a tout modele qui expose `hidden_states` et un
+    `Wav2Vec2FeatureExtractor` (ou equivalent) : MERT-v1-*, MuQ-large-*.
+    `trust_remote_code=True` est requis pour MuQ (code custom sur le Hub) et ne
+    gene pas MERT.
+    """
     from transformers import AutoModel, Wav2Vec2FeatureExtractor
 
     model = (
@@ -87,7 +133,43 @@ def _load_mert(model_id):
     return {"model": model, "processor": processor}
 
 
-_LOADERS = {"clap": _load_clap, "mert": _load_mert}
+def _load_musicfm(model_id):
+    """MusicFM : poids + stats depuis HF, code via le paquet `musicfm`.
+
+    Necessite :
+        pip install git+https://github.com/minzwon/musicfm.git
+    """
+    try:
+        from musicfm.model.musicfm_25hz import MusicFM25Hz
+    except ImportError as e:
+        raise ImportError(
+            "MusicFM requiert le paquet `musicfm`. Installe-le avec :\n"
+            "    pip install git+https://github.com/minzwon/musicfm.git"
+        ) from e
+    from huggingface_hub import hf_hub_download
+
+    model_path = hf_hub_download(repo_id=model_id, filename="pretrained_0423.pt")
+    stat_path = hf_hub_download(repo_id=model_id, filename="msd_stats.json")
+    model = (
+        MusicFM25Hz(
+            is_flash=False,
+            stat_path=stat_path,
+            model_path=model_path,
+        )
+        .to(_device())
+        .eval()
+    )
+    return {"model": model}
+
+
+_LOADERS = {
+    "clap": _load_clap,
+    "larger_clap_music": _load_clap,
+    "mert_95m": _load_hf_auto,
+    "mert_330m": _load_hf_auto,
+    "muq_large": _load_hf_auto,
+    "musicfm": _load_musicfm,
+}
 
 
 def load_model(name):
@@ -106,6 +188,15 @@ def load_model(name):
     return handle
 
 
+def unload_model(name):
+    """Libere un modele charge (RAM + VRAM) pour enchainer plusieurs modeles."""
+    if name in _LOADED:
+        del _LOADED[name]
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 # %% Cellule 4 - Embedders specifiques
 def _to_audio_vector(out):
     """Extrait un tenseur (batch, dim) de la sortie de get_audio_features."""
@@ -119,11 +210,23 @@ def _to_audio_vector(out):
     )
 
 
-def _iter_chunks(y, chunk_len):
+def _iter_chunks(y, chunk_len, pad=False):
+    """Decoupe `y` en morceaux de `chunk_len` echantillons.
+
+    - `pad=False` : le dernier morceau peut etre plus court (CLAP, MERT).
+    - `pad=True`  : le dernier morceau est complete par des zeros pour les
+      modeles a fenetre FIXE (MuQ, MusicFM, 30 s). Ne jette JAMAIS la queue.
+    """
     if len(y) <= chunk_len:
-        return [y]
-    return [y[i:i + chunk_len]
-            for i in range(0, len(y) - chunk_len + 1, chunk_len)]
+        c = y
+        if pad and len(c) < chunk_len:
+            c = np.pad(c, (0, chunk_len - len(c)), mode="constant")
+        return [c]
+    chunks = [y[i:i + chunk_len] for i in range(0, len(y), chunk_len)]
+    if pad and len(chunks[-1]) < chunk_len:
+        chunks[-1] = np.pad(
+            chunks[-1], (0, chunk_len - len(chunks[-1])), mode="constant")
+    return chunks
 
 
 def _embed_clap(handle, path, cfg):
@@ -134,7 +237,7 @@ def _embed_clap(handle, path, cfg):
     processor, model = handle["processor"], handle["model"]
     device = _device()
     embs = []
-    for c in _iter_chunks(y, chunk_len):
+    for c in _iter_chunks(y, chunk_len, pad=False):
         inputs = processor(audio=c, sampling_rate=sr,
                            return_tensors="pt").to(device)
         with torch.no_grad():
@@ -143,7 +246,11 @@ def _embed_clap(handle, path, cfg):
     return np.mean(embs, axis=0)
 
 
-def _embed_mert(handle, path, cfg):
+def _embed_hidden_states(handle, path, cfg, pad):
+    """Pattern generique : waveform -> processor -> hidden_states[-1] -> mean.
+
+    Utilise par MERT (pad=False) et MuQ (pad=True, fenetre 30 s).
+    """
     sr = int(cfg["sr"])
     chunk_len = int(cfg["chunk_sec"] * sr)
     layer = int(cfg.get("layer", -1))
@@ -152,7 +259,7 @@ def _embed_mert(handle, path, cfg):
     processor, model = handle["processor"], handle["model"]
     device = _device()
     embs = []
-    for c in _iter_chunks(y, chunk_len):
+    for c in _iter_chunks(y, chunk_len, pad=pad):
         inputs = processor(c, sampling_rate=sr,
                            return_tensors="pt").to(device)
         with torch.no_grad():
@@ -162,7 +269,39 @@ def _embed_mert(handle, path, cfg):
     return np.mean(embs, axis=0)
 
 
-_EMBEDDERS = {"clap": _embed_clap, "mert": _embed_mert}
+def _embed_mert(handle, path, cfg):
+    return _embed_hidden_states(handle, path, cfg, pad=False)
+
+
+def _embed_muq(handle, path, cfg):
+    return _embed_hidden_states(handle, path, cfg, pad=True)
+
+
+def _embed_musicfm(handle, path, cfg):
+    sr = int(cfg["sr"])
+    chunk_len = int(cfg["chunk_sec"] * sr)
+    layer = int(cfg.get("layer", 10))
+    y, _ = librosa.load(str(path), sr=sr, mono=True)
+
+    model = handle["model"]
+    device = _device()
+    embs = []
+    for c in _iter_chunks(y, chunk_len, pad=True):
+        x = torch.from_numpy(c).float().unsqueeze(0).to(device)
+        with torch.no_grad():
+            hidden = model.get_features(x, layer=layer)  # (1, T, D)
+        embs.append(hidden.mean(dim=1).cpu().numpy()[0])
+    return np.mean(embs, axis=0)
+
+
+_EMBEDDERS = {
+    "clap": _embed_clap,
+    "larger_clap_music": _embed_clap,
+    "mert_95m": _embed_mert,
+    "mert_330m": _embed_mert,
+    "muq_large": _embed_muq,
+    "musicfm": _embed_musicfm,
+}
 
 
 # %% Cellule 5 - Cache disque
@@ -178,9 +317,9 @@ def cache_dir(model_name, playlist_tag):
 def get_embeddings(model_name, wav_dir, playlist_tag, force=False):
     """Retourne (embeddings L2-normalisees, noms) pour un modele et une playlist.
 
-    - Reutilise le cache disque si `meta.json` correspond au modele et a
-      `embed_cfg`. Changer de playlist ou d'`embed_cfg` -> recalcul ; changer
-      de metrique -> NON (on relit le cache).
+    - Reutilise le cache disque si `meta.json` correspond au modele, a
+      `embed_cfg` et a `EMBED_VERSION`. Changer de playlist ou d'`embed_cfg`
+      -> recalcul ; changer de metrique -> NON (on relit le cache).
     - `force=True` recalcule et ecrase le cache.
     """
     if model_name not in MODELS:
@@ -197,7 +336,8 @@ def get_embeddings(model_name, wav_dir, playlist_tag, force=False):
         meta = json.loads(meta_file.read_text())
         expected_cfg = MODELS[model_name]["embed_cfg"]
         if (meta.get("model_id") == MODELS[model_name]["model_id"]
-                and meta.get("embed_cfg") == expected_cfg):
+                and meta.get("embed_cfg") == expected_cfg
+                and meta.get("version") == EMBED_VERSION):
             embeddings = np.load(emb_file)
             names = list(np.load(names_file))
             print(f"[cache] {model_name} | {playlist_tag} -> {embeddings.shape}")
@@ -230,6 +370,7 @@ def get_embeddings(model_name, wav_dir, playlist_tag, force=False):
         "model_name": model_name,
         "model_id": MODELS[model_name]["model_id"],
         "embed_cfg": cfg,
+        "version": EMBED_VERSION,
         "dim": int(embeddings.shape[1]),
         "n_tracks": int(embeddings.shape[0]),
         "playlist_tag": playlist_tag,
