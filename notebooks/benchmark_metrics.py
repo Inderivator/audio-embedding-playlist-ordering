@@ -8,10 +8,15 @@
 #   - Cellule B : heatmap cosinus + radial plot top-k (cellule 14).
 #
 # Utilise `parse_name` / `find_track` de `data_prep` (meme dossier).
+#
+# Pour l'exploration interactive, preferer `build_explorer(results)` : il
+# construit un arbre de widgets stable (modele + reference + k) SANS imbriquer
+# d'`Output`, ce qui evite le bug "reference figee sur le 1er morceau".
 
 # %% Cellule 1 - Imports
 import numpy as np
 from scipy.stats import rankdata
+from IPython.display import display
 
 from data_prep import parse_name, find_track
 
@@ -54,6 +59,7 @@ def confusion_matrix(labels, sim):
 
 def geometry_report(model_name, names, sim):
     """Imprime le bloc A pour un modele et renvoie un dict de metriques."""
+    names = [str(n) for n in names]
     labels = np.array([parse_name(nm)[0] for nm in names])
     genres = sorted(set(labels))
     chance = 1.0 / len(genres)
@@ -88,6 +94,7 @@ def compute_sim(embeddings):
 def plot_heatmap(names, sim, title=None):
     import plotly.graph_objects as go
 
+    names = [str(n) for n in names]
     labels = np.array([parse_name(nm)[0] for nm in names])
     perm = np.argsort(labels, kind="stable")
     S = sim[np.ix_(perm, perm)]
@@ -102,13 +109,16 @@ def plot_heatmap(names, sim, title=None):
         template="plotly_white", width=1000, height=950,
         xaxis=dict(tickangle=-90, tickfont=dict(size=8)),
         yaxis=dict(visible=False, autorange="reversed", tickfont=dict(size=8)))
-    fig.show()
+    # `display(fig)` (et non `fig.show()`) : respecte un contexte
+    # `with output:` / `widgets.Output`, indispensable pour les widgets.
+    display(fig)
 
 
 # %% Cellule 4 - Radial plot des k plus proches voisins
 def _build_radial(names, sim, query, k=15, model_label=None):
     import plotly.graph_objects as go
 
+    names = [str(n) for n in names]
     i = find_track(query, names)
     labels = np.array([parse_name(nm)[0] for nm in names])
     order = np.array(
@@ -167,19 +177,24 @@ def _build_radial(names, sim, query, k=15, model_label=None):
 
 
 def neighbors_widget(names, sim, k0=15, model_label=None):
-    """Dropdown reference + slider k, mise a jour EN PLACE (pas d'empilement)."""
+    """Dropdown reference + slider k, mise a jour EN PLACE (pas d'empilement).
+
+    Affiche directement (a appeler au niveau racine, PAS dans un autre
+    `widgets.Output`). Pour le benchmark multi-modeles, preferer
+    `build_explorer`.
+    """
     import ipywidgets as widgets
-    from IPython.display import display
     import plotly.graph_objects as go
     import plotly.io as pio
 
     pio.renderers.default = "plotly_mimetype"
+    names = [str(n) for n in names]
 
     w_song = widgets.Dropdown(
         options=names, value=names[0],
         description="Reference :", layout=widgets.Layout(width="650px"))
     w_k = widgets.IntSlider(
-        value=k0, min=3, max=min(40, len(names) - 1),
+        value=k0, min=3, max=max(3, min(40, len(names) - 1)),
         description="Top k :", continuous_update=False)
 
     out = widgets.Output()
@@ -199,8 +214,109 @@ def neighbors_widget(names, sim, k0=15, model_label=None):
 
 
 def explore_model(model_name, names, sim, k0=15):
-    """Heatmap + widget top-k pour UN modele."""
+    """Heatmap + widget top-k pour UN modele (a appeler au niveau racine)."""
     plot_heatmap(
         names, sim,
         title=f"Similarite cosinus - {model_name} (triee par genre)")
     neighbors_widget(names, sim, k0=k0, model_label=model_name)
+
+
+# %% Cellule 5 - Explorateur complet multi-modeles (widget unique et stable)
+def build_explorer(results, k0=15):
+    """Construit UN arbre de widgets stable pour explorer plusieurs modeles.
+
+    `results` : {model_name: {"names": [...], "sim": ndarray, ...}}.
+
+    Structure (tous au niveau racine, AUCUN `Output` imbrique) :
+
+        [ Modele ]                         <- Dropdown
+        [ heatmap du modele courant ]      <- Output #1
+        [ Reference (morceau) ]            <- Dropdown
+        [ Top k ]                          <- IntSlider
+        [ radial des voisins ]             <- Output #2
+
+    - Changer de modele met a jour les options du Dropdown "Reference" et
+      redessine heatmap + radial.
+    - Changer de morceau / de k redessine uniquement le radial.
+
+    Renvoie le `VBox` a passer a `display(...)`. Ce design evite le bug des
+    `Output` imbriques qui fige la reference sur le premier morceau.
+    """
+    import ipywidgets as widgets
+    import plotly.graph_objects as go
+    import plotly.io as pio
+
+    pio.renderers.default = "plotly_mimetype"
+
+    models = list(results.keys())
+    if not models:
+        raise ValueError("`results` est vide : rien a explorer.")
+
+    first = models[0]
+    first_names = [str(n) for n in results[first]["names"]]
+
+    w_model = widgets.Dropdown(
+        options=models, value=first, description="Modele :",
+        layout=widgets.Layout(width="400px"))
+    w_song = widgets.Dropdown(
+        options=first_names, value=first_names[0], description="Reference :",
+        layout=widgets.Layout(width="650px"))
+    w_k = widgets.IntSlider(
+        value=k0, min=3, max=max(3, min(40, len(first_names) - 1)),
+        description="Top k :", continuous_update=False)
+
+    heat_out = widgets.Output()
+    radial_out = widgets.Output()
+
+    state = {
+        "names": first_names,
+        "sim": results[first]["sim"],
+        "updating": False,
+    }
+
+    def _render_heatmap():
+        with heat_out:
+            heat_out.clear_output(wait=True)
+            plot_heatmap(
+                state["names"], state["sim"],
+                title=(f"Similarite cosinus - {w_model.value} "
+                       "(triee par genre)"))
+
+    def _render_radial():
+        if w_song.value is None:
+            return
+        traces, layout = _build_radial(
+            state["names"], state["sim"], w_song.value, w_k.value,
+            model_label=w_model.value)
+        fig = go.Figure(data=traces, layout=layout)
+        with radial_out:
+            radial_out.clear_output(wait=True)
+            display(fig)
+
+    def _on_track(*_):
+        if state["updating"]:
+            return
+        _render_radial()
+
+    def _on_model(*_):
+        state["updating"] = True
+        try:
+            r = results[w_model.value]
+            state["names"] = [str(n) for n in r["names"]]
+            state["sim"] = r["sim"]
+            w_k.max = max(3, min(40, len(state["names"]) - 1))
+            w_song.options = state["names"]
+            w_song.value = state["names"][0]
+        finally:
+            state["updating"] = False
+        _render_heatmap()
+        _render_radial()
+
+    w_model.observe(_on_model, names="value")
+    w_song.observe(_on_track, names="value")
+    w_k.observe(_on_track, names="value")
+
+    _render_heatmap()
+    _render_radial()
+
+    return widgets.VBox([w_model, heat_out, w_song, w_k, radial_out])

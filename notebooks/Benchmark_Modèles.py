@@ -147,26 +147,11 @@ for name in results:
 
 
 # %% Cellule 7 - Exploration visuelle (heatmap + top-k) par modele
-# Un dropdown "modele" pilote la figure ; on nettoie la sortie a chaque
-# changement pour ne jamais empiler heatmaps/widgets.
-# Les options sont les modeles qui ont produit des embeddings avec succes.
-import ipywidgets as widgets
+# Un SEUL arbre de widgets stable (modele + reference + k), affiche au niveau
+# racine. Chaque changement met a jour les figures en place, sans recreer de
+# widgets ni imbriquer d'Output : c'est ce qui garantit que le Dropdown
+# "Reference" reste visible et que le radial s'actualise a chaque morceau.
 from IPython.display import display
-from benchmark_metrics import explore_model
+from benchmark_metrics import build_explorer
 
-_options = list(results.keys())
-w_model = widgets.Dropdown(
-    options=_options, value=_options[0], description="Modele :")
-_container = widgets.Output()
-
-
-def _render_model(*_):
-    with _container:
-        _container.clear_output(wait=True)
-        r = results[w_model.value]
-        explore_model(w_model.value, r["names"], r["sim"])
-
-
-w_model.observe(_render_model, names="value")
-display(w_model, _container)
-_render_model()
+display(build_explorer(results))
