@@ -9,6 +9,12 @@
 #     from model_zoo import get_embeddings
 #     embs, names = get_embeddings(model_name, wav_dir, playlist_tag, force=False)
 #
+# Un module .py s'execute a l'import : inutile de lancer ses cellules a la
+# main, `from model_zoo import ...` suffit. Le registre `MODELS` est fige des
+# l'import ; si `get_embeddings` leve "Modele inconnu" alors que le nom est
+# ci-dessous, c'est qu'un VIEUX module est encore en cache dans le kernel
+# Jupyter -> redemarrer le kernel.
+#
 # Le telechargement des poids HuggingFace se fait automatiquement au premier
 # `from_pretrained` et est mis en cache dans ~/.cache/huggingface par la lib.
 # Un seul telechargement par modele, donc : rien a ecrire pour ca.
@@ -20,6 +26,13 @@
 #   - mert_330m         : m-a-p/MERT-v1-330M                 (1024d, 24k, 10s)
 #   - muq_large         : OpenMuQ/MuQ-large-msd-iter         (1024d, 24k, 30s)
 #   - musicfm           : minzwon/MusicFM  (paquet `musicfm`) (1024d, 24k, 30s)
+#
+# MusicFM n'est PAS pip-installable (pas de setup.py/pyproject.toml dans le
+# depot). Installation :
+#     git clone https://github.com/minzwon/musicfm.git third_party/musicfm
+#     pip install -r third_party/musicfm/requirements.txt   # si present
+#     pip install einops torchaudio                        # sinon
+# `_import_musicfm` ci-dessous retrouve tout seul third_party/musicfm.
 #
 # Cache disque des embeddings :
 #     data/embeddings/<model>/<playlist_tag>/<embed_cfg>/embeddings.npy
@@ -35,7 +48,9 @@
 from __future__ import annotations
 
 import gc
+import importlib
 import json
+import sys
 import time
 from pathlib import Path
 
@@ -133,19 +148,68 @@ def _load_hf_auto(model_id):
     return {"model": model, "processor": processor}
 
 
-def _load_musicfm(model_id):
-    """MusicFM : poids + stats depuis HF, code via le paquet `musicfm`.
+def _musicfm_candidates():
+    """Dossiers ou chercher un clone local du depot `musicfm`.
 
-    Necessite :
-        pip install git+https://github.com/minzwon/musicfm.git
+    On teste `third_party/musicfm` puis `musicfm/`, en partant du CWD et du
+    dossier de ce fichier (script lance depuis la racine ou depuis notebooks/).
     """
+    roots = [Path.cwd()]
     try:
-        from musicfm.model.musicfm_25hz import MusicFM25Hz
-    except ImportError as e:
-        raise ImportError(
-            "MusicFM requiert le paquet `musicfm`. Installe-le avec :\n"
-            "    pip install git+https://github.com/minzwon/musicfm.git"
-        ) from e
+        here = Path(__file__).resolve().parent
+        roots.extend([here, here.parent])
+    except NameError:
+        pass  # pas de __file__ dans un vrai notebook / interpreteur
+
+    out, seen = [], set()
+    for root in roots:
+        for cand in (root / "third_party" / "musicfm", root / "musicfm"):
+            key = str(cand)
+            if cand.is_dir() and key not in seen:
+                seen.add(key)
+                out.append(cand)
+    return out
+
+
+def _import_musicfm():
+    """Importe `MusicFM25Hz` depuis le paquet `musicfm`.
+
+    Le depot n'a ni setup.py ni pyproject.toml : `pip install git+...` echoue.
+    On gere donc deux cas :
+      1. le paquet est deja importable (installe a la main / copie dans
+         site-packages) ;
+      2. un clone local existe (`third_party/musicfm` ou `musicfm/`) : on
+         l'ajoute au sys.path puis on reessaie.
+    Si aucune solution ne marche, on remonte l'erreur d'import RELLE (qui dit
+    par exemple qu'`einops` manque) en plus des instructions de clone.
+    """
+    last_err = None
+    for cand in [None, *_musicfm_candidates()]:
+        if cand is not None and str(cand) not in sys.path:
+            sys.path.insert(0, str(cand))
+        try:
+            mod = importlib.import_module("musicfm.model.musicfm_25hz")
+            return mod.MusicFM25Hz
+        except ImportError as e:
+            last_err = e
+        except ModuleNotFoundError as e:
+            last_err = e
+
+    raise ImportError(
+        "MusicFM est introuvable. Le depot officiel n'etant pas packagé, "
+        "`pip install git+https://github.com/minzwon/musicfm.git` ne peut pas "
+        "fonctionner (ni setup.py ni pyproject.toml). Fais :\n"
+        "    git clone https://github.com/minzwon/musicfm.git third_party/musicfm\n"
+        "    pip install -r third_party/musicfm/requirements.txt   # si present\n"
+        "    pip install einops torchaudio                        # sinon\n"
+        "model_zoo ajoutera `third_party/musicfm` au sys.path tout seul.\n"
+        f"Cause du dernier echec d'import : {last_err!r}"
+    ) from last_err
+
+
+def _load_musicfm(model_id):
+    """MusicFM : poids + stats depuis HF, code via le clone local `musicfm`."""
+    MusicFM25Hz = _import_musicfm()
     from huggingface_hub import hf_hub_download
 
     model_path = hf_hub_download(repo_id=model_id, filename="pretrained_0423.pt")

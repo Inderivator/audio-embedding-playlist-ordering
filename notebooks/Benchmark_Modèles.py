@@ -19,6 +19,12 @@
 #
 # Les modeles sont liberes (RAM/VRAM) apres chaque calcul d'embeddings pour
 # pouvoir enchainer MERT-330M / MuQ-large / MusicFM sur la meme machine.
+#
+# RAPPEL : les modules .py (`model_zoo`, `data_prep`, `benchmark_metrics`)
+# s'executent a l'import. Il ne faut PAS lancer leurs cellules a la main.
+# Si un modele est signale "inconnu" alors qu'il est dans `MODELS_TO_TEST`,
+# c'est qu'un ancien `model_zoo` est encore en cache dans le kernel Jupyter :
+# redemarrer le kernel, puis relancer les cellules 1 -> 4.
 
 # %% Cellule 1 - Bootstrap des imports
 # Permet d'importer data_prep/model_zoo/benchmark_metrics que le script soit
@@ -54,7 +60,33 @@ FORCE_RECOMPUTE = False             # True = recalcule les embeddings
 FREE_MODEL_AFTER_EMBED = True       # libere la RAM/VRAM apres chaque modele
 
 
-# %% Cellule 3 - Preparation des WAV (idempotent)
+# %% Cellule 3 - Verification du registre de modeles
+# Garde-fou contre le cas classique : un kernel Jupyter qui a deja importe un
+# ANCIENNE version de model_zoo (a 2 modeles) garde l'ancien objet en memoire.
+# On affiche le fichier reellement importe et on valide les noms demandes.
+import model_zoo
+from model_zoo import available_models
+
+_known = available_models()
+print(f"model_zoo importe depuis : {Path(model_zoo.__file__).resolve()}")
+print(f"Modeles disponibles      : {_known}")
+
+_unknown = [m for m in MODELS_TO_TEST if m not in _known]
+if _unknown:
+    raise RuntimeError(
+        f"Modele(s) absent(s) du registre : {_unknown}\n"
+        f"Disponibles : {_known}\n"
+        f"Fichier importe : {Path(model_zoo.__file__).resolve()}\n"
+        "Correctifs possibles :\n"
+        "  1) Redemarrer le kernel Jupyter (un module deja importe n'est "
+        "jamais rechargé).\n"
+        "  2) Verifier que le fichier ci-dessus est bien "
+        "notebooks/model_zoo.py (et pas une copie ailleurs).\n"
+        "  3) Relancer la cellule 1 (bootstrap) puis cette cellule."
+    )
+
+
+# %% Cellule 4 - Preparation des WAV (idempotent)
 from data_prep import ensure_wavs
 
 wav_dir, run_tag = ensure_wavs(PLAYLIST_NAME, SUBDIRS)
@@ -62,7 +94,7 @@ print(f"WAV dir  : {wav_dir}")
 print(f"Run tag  : {run_tag}")
 
 
-# %% Cellule 4 - Embeddings + similarite (avec cache)
+# %% Cellule 5 - Embeddings + similarite (avec cache)
 # Un echec sur un modele (paquet manquant, OOM, etc.) n'arrete pas les autres.
 from model_zoo import get_embeddings, unload_model
 from benchmark_metrics import compute_sim
@@ -95,7 +127,7 @@ if not results:
     raise RuntimeError("Aucun modele n'a pu produire d'embeddings.")
 
 
-# %% Cellule 5 - Comparatif qualite de la geometrie
+# %% Cellule 6 - Comparatif qualite de la geometrie
 from benchmark_metrics import geometry_report
 
 summary = {}
@@ -114,7 +146,7 @@ for name in results:
           f"{s['knn@1']:8.3f} {s['knn@5']:8.3f} {s['auc']:8.3f}")
 
 
-# %% Cellule 6 - Exploration visuelle (heatmap + top-k) par modele
+# %% Cellule 7 - Exploration visuelle (heatmap + top-k) par modele
 # Un dropdown "modele" pilote la figure ; on nettoie la sortie a chaque
 # changement pour ne jamais empiler heatmaps/widgets.
 # Les options sont les modeles qui ont produit des embeddings avec succes.
