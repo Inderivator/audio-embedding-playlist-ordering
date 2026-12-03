@@ -27,6 +27,25 @@
 #   - muq_large         : OpenMuQ/MuQ-large-msd-iter         (1024d, 24k, 30s)
 #   - musicfm           : minzwon/MusicFM  (paquet `musicfm`) (1024d, 24k, 30s)
 #
+# IMPORTANT - version de `transformers` :
+#   `transformers >= 4.48` introduit un dispatch d'attention obligatoire
+#   (`AttentionInterface`) qui casse MuQ et MusicFM :
+#     - MuQ     : lit `config._attn_implementation` sur le config `EasyDict`
+#                 du code custom -> AttributeError
+#                 ("'EasyDict' object has no attribute '_attn_implementation'").
+#                 `_patch_easydict_attn()` fournit un fallback 'eager', mais le
+#                 plus propre est de rester en `transformers < 4.48`.
+#     - MusicFM : le dispatch laisse `hidden_states` non peuple -> le `forward`
+#                 du clone leve KeyError('hidden_states').
+#   -> `requirements.txt` pin `transformers>=4.44,<4.48`.
+#
+# MuQ : `AutoModel.from_pretrained(...)` NE PEUT PAS fonctionner, le
+# `config.json` du repo HF n'a ni `model_type` ni `auto_map`. Seul chemin :
+#     pip install muq
+# Le paquet publie actuellement `MuQ` mais **pas** `MuQProcessor` : le code
+# retombe alors sur une normalisation manuelle zero-mean/unit-variance, ce qui
+# est l'equivalent de `Wav2Vec2FeatureExtractor(do_normalize=True)`.
+#
 # MusicFM n'est PAS pip-installable (pas de setup.py/pyproject.toml dans le
 # depot). `_import_musicfm` tente un CLONE AUTOMATIQUE dans third_party/musicfm
 # puis ajoute le dossier au sys.path. Pour le faire a la main :
@@ -148,13 +167,16 @@ def _load_hf_auto(model_id):
 
 
 def _load_via_auto_map(model_id):
-    """Charge un modele custom en lisant directement son `auto_map` (MuQ).
+    """Charge un modele custom en lisant directement son `auto_map`.
 
     `AutoModel.from_pretrained` echoue parfois ("Unrecognized model ... Should
     have a `model_type` key") quand le `config.json` expose la classe modele
     sous une cle differente de `AutoModel` (ex. `AutoModelForAudioXVector`).
     On inspecte alors toutes les cles `AutoModel*` et on instancie la premiere
     qui fonctionne.
+
+    Note : ne peut PAS aider MuQ, dont le `config.json` n'a ni `model_type` ni
+    `auto_map` (seul le paquet pip `muq` charge ce modele).
     """
     from transformers import AutoConfig
     from transformers.dynamic_module_utils import get_class_from_dynamic_module
@@ -178,11 +200,53 @@ def _load_via_auto_map(model_id):
     )
 
 
+def _patch_easydict_attn():
+    """Rend `_attn_implementation` disponible sur les configs `EasyDict`.
+
+    Depuis transformers 4.48, le dispatch d'attention (`AttentionInterface`)
+    lit `config._attn_implementation` sur N'IMPORTE quel objet config, y
+    compris les `EasyDict` utilises par le code custom de MuQ. Cet attribut
+    n'existe pas -> AttributeError qui casse le forward de MuQ.
+
+    On renvoie '"eager"' (equivalent du mode d'attention par defaut) quand
+    l'attribut est absent, et on laisse le reste du comportement d'EasyDict
+    intact. Idempotent : sur transformers < 4.48, ce patch ne sert a rien
+    mais ne gene pas (l'attribut n'est simplement jamais lu).
+    """
+    try:
+        from easydict import EasyDict
+    except ImportError:
+        return
+
+    if getattr(EasyDict, "_playlist_attn_patched", False):
+        return
+
+    orig_getattr = EasyDict.__getattr__
+
+    def _getattr(self, name):
+        if name == "_attn_implementation":
+            try:
+                return self[name]
+            except KeyError:
+                return "eager"
+        return orig_getattr(self, name)
+
+    EasyDict.__getattr__ = _getattr
+    EasyDict._playlist_attn_patched = True
+
+
 def _load_muq(model_id):
+    """Charge MuQ via le paquet pip `muq` (seul chemin possible).
+
+    Le `config.json` de OpenMuQ/MuQ-large-msd-iter n'a ni `model_type` ni
+    `auto_map`, donc `AutoModel` / `AutoConfig` / `_load_via_auto_map`
+    echouent tous avec :
+        "Unrecognized model ... Should have a `model_type` key"
+    On ne les tente donc meme pas (ca evite des messages d'erreur trompeurs).
+    """
+    _patch_easydict_attn()
     errors = []
 
-    # Seul chemin fiable : le paquet pip `muq` (le config.json du repo HF
-    # n'a ni `model_type` ni `auto_map` -> AutoModel/AutoConfig refusent).
     try:
         from muq import MuQ
         model = MuQ.from_pretrained(model_id).to(_device()).eval()
@@ -204,7 +268,12 @@ def _load_muq(model_id):
 def _load_muq_processor(model_id):
     """Renvoie un processor (ou None). Aucune dependance obligatoire : si
     tout echoue, `_embed_muq` fait la normalisation zero-mean/unit-variance
-    manuellement, ce qui est suffisant pour MuQ (wav2vec2-like)."""
+    manuellement, ce qui est suffisant pour MuQ (wav2vec2-like).
+
+    En pratique le paquet `muq` publie `MuQ` mais pas `MuQProcessor`, et le
+    repo HF n'expose aucun `preprocessor_config.json` exploitable : on
+    retourne donc souvent `None` (comportement attendu, pas une erreur).
+    """
     try:
         from muq import MuQProcessor
         return MuQProcessor.from_pretrained(model_id)
@@ -227,6 +296,7 @@ def _load_muq_processor(model_id):
 
     print("  [muq] aucun processor utilisable -> normalisation manuelle.")
     return None
+
 
 def _musicfm_candidates():
     """Dossiers ou chercher un clone local du depot `musicfm`.
@@ -453,6 +523,7 @@ def _embed_clap(handle, path, cfg):
         embs.append(_to_audio_vector(out).cpu().numpy()[0])
     return np.mean(embs, axis=0)
 
+
 def _embed_hidden_states(handle, path, cfg, pad, min_tail=None):
     import inspect as _inspect
 
@@ -491,12 +562,13 @@ def _embed_hidden_states(handle, path, cfg, pad, min_tail=None):
         with torch.no_grad():
             try:
                 out = model(**inputs, output_hidden_states=True)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, AttributeError, KeyError):
                 out = model(**inputs)
 
         vec = _select_hidden(out, layer)          # (1, T, D)
         embs.append(vec.mean(dim=1).cpu().numpy()[0])
     return np.mean(embs, axis=0)
+
 
 def _select_hidden(out, layer):
     """Ramene une sortie de modele a un tenseur (1, T, D)."""
@@ -569,10 +641,16 @@ def _embed_muq(handle, path, cfg):
         embs.append(vec.mean(dim=1).cpu().numpy()[0])
     return np.mean(embs, axis=0)
 
+
 def _call_muq_forward(model, x):
     """Plusieurs conventions d'appel : la signature de MuQ.forward varie
     selon la version du paquet pip. On essaie `x` positionnel d'abord,
-    puis le kwarg `input_values` (au cas ou)."""
+    puis le kwarg `input_values` (au cas ou).
+
+    `AttributeError` est capturee : sur transformers >= 4.48 le dispatch
+    d'attention lit `config._attn_implementation` sur un `EasyDict` et leve
+    cet attribut si `_patch_easydict_attn()` n'a pas pu s'appliquer.
+    """
     attempts = (
         lambda: model(x, output_hidden_states=True),
         lambda: model(x),
@@ -582,12 +660,13 @@ def _call_muq_forward(model, x):
     for fn in attempts:
         try:
             return fn()
-        except (TypeError, ValueError, KeyError) as e:
+        except (TypeError, ValueError, KeyError, AttributeError) as e:
             last_err = e
     raise RuntimeError(
         "MuQ : aucun appel de forward n'a fonctionne. "
         f"Derniere erreur : {last_err!r}"
     )
+
 
 def _embed_musicfm(handle, path, cfg):
     sr = int(cfg["sr"])
@@ -653,6 +732,7 @@ def _musicfm_features(model, x, layer):
         f"Methodes dispo sur le modele : {methods}\n"
         f"Derniere erreur : {last_err!r}"
     )
+
 
 def _musicfm_to_tensor(out, layer):
     """Ramene une sortie MusicFM a un tenseur 2D/3D.

@@ -16,11 +16,18 @@
 torch>=2.2
 
 # --- Embeddings audio (CLAP, MERT, MuQ) ---
-# transformers>=4.44 est recommande : le code custom de MuQ
-# (trust_remote_code=True) est plus fiable sur les versions recentes.
-# Les poids HuggingFace sont telecharges au premier lancement puis mis en
-# cache dans ~/.cache/huggingface (un seul telechargement par modele).
-transformers>=4.44
+# BORNE HAUTE OBLIGATOIRE (`<4.48`).
+# transformers 4.48 a introduit un dispatch d'attention (`AttentionInterface`)
+# qui casse deux modeles du benchmark :
+#   - MuQ     : lit `config._attn_implementation` sur le config `EasyDict` du
+#               code custom -> AttributeError
+#               ("'EasyDict' object has no attribute '_attn_implementation'")
+#   - MusicFM : le dispatch laisse `hidden_states` non peuple -> le `forward`
+#               du clone leve KeyError('hidden_states')
+# Les versions 4.44 -> 4.47 fonctionnent pour clap / larger_clap_music /
+# mert_95m / mert_330m / muq_large / musicfm.
+# Si un modele exige un jour >= 4.48, il faudra l'isoler dans un venv dedie.
+transformers>=4.44,<4.48
 
 # --- Traitement audio ---
 librosa>=0.10.2
@@ -32,17 +39,28 @@ soundfile>=0.12.1
 # pychorus date de 2019 et n'est pas compatible avec numpy 2.x,
 # d'ou le pin numpy<2 ci-dessous. Si pychorus plante malgre tout
 # recreer le venv en Python 3.11.
- pychorus==0.1
+pychorus==0.1
 
 # --- numpy < 2 obligatoire pour la compatibilite pychorus ---
 numpy<2
 
-# --- MuQ : fallback optionnel ---
-# Si `AutoModel.from_pretrained("OpenMuQ/MuQ-large-msd-iter",
-# trust_remote_code=True)` echoue ("Unrecognized model ... Should have a
-# `model_type` key"), installer le paquet officiel :
+# --- MuQ : NECESSAIRE pour le modele "muq_large" ---
+# Volontairement PAS dans les dependances actives ci-dessus, car le paquet
+# `muq` peut tirer ses propres contraintes sur transformers/torch et entrer en
+# conflit avec le pin `transformers<4.48`. A installer a la main :
 #   pip install muq
-# `model_zoo._load_muq()` l'utilise automatiquement en dernier recours.
+#
+# Pourquoi c'est le SEUL chemin : le `config.json` de
+# OpenMuQ/MuQ-large-msd-iter n'a ni `model_type` ni `auto_map`, donc
+#   AutoModel.from_pretrained(..., trust_remote_code=True)
+#   AutoConfig.from_pretrained(..., trust_remote_code=True)
+# levent tous les deux :
+#   "Unrecognized model ... Should have a `model_type` key in its config.json"
+#
+# A savoir : le paquet publie `MuQ` mais PAS `MuQProcessor`.
+# `model_zoo._load_muq_processor()` renvoie alors `None` et
+# `model_zoo._embed_muq()` fait la normalisation zero-mean/unit-variance
+# manuellement (= ce que fait Wav2Vec2FeatureExtractor(do_normalize=True)).
 
 # --- MusicFM (OPTIONNEL : modele "musicfm" du benchmark) ---
 # ATTENTION : MusicFM n'est PAS installable via pip. Le depot officiel
