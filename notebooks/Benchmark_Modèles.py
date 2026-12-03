@@ -16,19 +16,20 @@
 #      changer de metrique NON.
 #   3. Rapport de geometrie par modele + tableau comparatif.
 #   4. Selection du modele a explorer visuellement.
+#   5. Diagnostics `larger_clap_music` (cellule 8, sans recalcul).
 #
 # Les modeles sont liberes (RAM/VRAM) apres chaque calcul d'embeddings pour
 # pouvoir enchainer MERT-330M / MuQ-large / MusicFM sur la meme machine.
 #
-# RAPPEL : les modules .py (`model_zoo`, `data_prep`, `benchmark_metrics`)
-# s'executent a l'import. Il ne faut PAS lancer leurs cellules a la main.
-# Si un modele est signale "inconnu" alors qu'il est dans `MODELS_TO_TEST`,
-# c'est qu'un ancien `model_zoo` est encore en cache dans le kernel Jupyter :
-# redemarrer le kernel, puis relancer les cellules 1 -> 4.
+# RAPPEL : les modules .py (`model_zoo`, `data_prep`, `benchmark_metrics`,
+# `clap_diagnostics`) s'executent a l'import. Il ne faut PAS lancer leurs
+# cellules a la main. Si un modele est signale "inconnu" alors qu'il est dans
+# `MODELS_TO_TEST`, c'est qu'un ancien `model_zoo` est encore en cache dans le
+# kernel Jupyter : redemarrer le kernel, puis relancer les cellules 1 -> 4.
 
 # %% Cellule 1 - Bootstrap des imports
-# Permet d'importer data_prep/model_zoo/benchmark_metrics que le script soit
-# lance depuis la racine du projet ou depuis notebooks/.
+# Permet d'importer data_prep/model_zoo/benchmark_metrics/clap_diagnostics
+# que le script soit lance depuis la racine du projet ou depuis notebooks/.
 import sys
 from pathlib import Path
 
@@ -155,12 +156,66 @@ from IPython.display import display
 from benchmark_metrics import build_explorer
 
 display(build_explorer(results))
-# %% Cellule Test
-import sys
-sys.path.insert(0, r"third_party\musicfm")
+
+
+# %% Cellule 8 - Diagnostics `larger_clap_music` (AUCUN recalcul d'embeddings)
+#
+# Tous les diagnostics ci-dessous lisent UNIQUEMENT `results[...]["sim"]`,
+# qui est deja en memoire, ou recharge en un `np.load()` depuis le cache
+# disque. AUCUN forward, AUCUNE conversion, AUCUN telechargement de poids.
+# Le message "[cache] ..." imprime au chargement le confirme.
+#
+# Niveaux fournis par `clap_diagnostics` :
+#   - Niveau 1 (instantané)          : sims, hubness, rang effectif, gap genre
+#   - Niveau 2 (~5 s)                : diff de config entre les deux CLAP
+#   - Niveau 3 (~1-2 min / modele)   : probe cible sur 2-4 morceaux
+#
+# Niveau 1 suffit pour le diagnostic principal. Niveaux 2 et 3 en commentaire
+# en bas, a activer seulement si le niveau 1 ne suffit pas.
+
+import clap_diagnostics as diag
+
+# --- Recuperation de `results` : memoire en priorite, SINON cache disque ---
 try:
-    import model.musicfm_25hz as m
-    print("OK :", m.MusicFM25Hz)
-except Exception as e:
-    print("FAIL :", repr(e))
+    _results = results
+    print(f"resultats en memoire : {list(_results)}")
+except NameError:
+    try:
+        _playlist = PLAYLIST_NAME
+        _subdirs = SUBDIRS
+        _models = MODELS_TO_TEST
+    except NameError:
+        _playlist = "Playlist_Test"
+        _subdirs = ()
+        _models = ["clap", "larger_clap_music", "mert_95m",
+                   "mert_330m", "muq_large", "musicfm"]
+        print(f"config non trouvee, fallback : {_playlist}, {_models}")
+
+    _wav_dir, _playlist_tag = ensure_wavs(_playlist, _subdirs)
+    _results = {}
+    for _name in _models:
+        try:
+            _emb, _names = get_embeddings(
+                _name, _wav_dir, _playlist_tag, force=False)
+            _results[_name] = {
+                "embeddings": _emb,
+                "names": _names,
+                "sim": compute_sim(_emb),
+            }
+        except Exception as _e:
+            print(f"[skip] {_name} : {_e}")
+    print(f"resultats charges depuis le cache : {list(_results)}")
+
+# --- Niveau 1 : diagnostics instantanes ---
+_diagnostics = diag.run_all_instant(_results, show_matrix=True)
+
+# --- Niveau 2 (optionnel) : diff de config CLAP, ~5 s, aucun poids charge ---
+# diag.clap_config_diff()
+
+# --- Niveau 3 (optionnel) : probe cible, ~1-2 min / modele ---
+# _wav_dir, _ = ensure_wavs(PLAYLIST_NAME, SUBDIRS)
+# _probe = diag.probe_forward(
+#     models=("clap", "larger_clap_music"),
+#     wav_dir=_wav_dir, n_pairs=4)
+# diag.probe_report(_probe)
 # %%
