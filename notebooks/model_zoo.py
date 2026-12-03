@@ -27,6 +27,20 @@
 #   - muq_large         : OpenMuQ/MuQ-large-msd-iter         (1024d, 24k, 30s)
 #   - musicfm           : minzwon/MusicFM  (paquet `musicfm`) (1024d, 24k, 30s)
 #
+# Diagnostic de pooling CLAP (`model_kwargs["clap_pool"]`) :
+#   Certains checkpoints CLAP (`larger_clap_music`) produisent un
+#   `pooler_output` qui s'effondre (sims cosinus >= 0.99) alors que leurs
+#   hidden states restent discriminants. `_embed_clap` accepte donc une
+#   option `clap_pool` lue sur `MODELS[name]["model_kwargs"]` (et NON sur
+#   `embed_cfg`, pour ne pas invalider les autres caches) :
+#     "pooler"      (defaut) -> `pooler_output` projete (comportement
+#                              historique).
+#     "mean_hidden"          -> moyenne temporelle des hidden states du
+#                              dernier layer, puis `audio_projection`.
+#   Une valeur non vide de `model_kwargs` ajoute un sous-dossier de cache
+#   dedie (`_model_kwargs_slug`) ; les autres modeles restent inchanges.
+#   L'option ne modifie PAS les poids charges : seul le pooling change.
+#
 # IMPORTANT - version de `transformers` :
 #   `transformers >= 4.48` introduit un dispatch d'attention obligatoire
 #   (`AttentionInterface`) qui casse MuQ et MusicFM :
@@ -54,14 +68,17 @@
 #     # torchaudio doit correspondre a ta version de torch
 #
 # Cache disque des embeddings :
-#     data/embeddings/<model>/<playlist_tag>/<embed_cfg>/embeddings.npy
-#     data/embeddings/<model>/<playlist_tag>/<embed_cfg>/names.npy
-#     data/embeddings/<model>/<playlist_tag>/<embed_cfg>/meta.json
+#     data/embeddings/<model>/<playlist_tag>/<embed_cfg>/[<model_kwargs>/]embeddings.npy
+#     data/embeddings/<model>/<playlist_tag>/<embed_cfg>/[<model_kwargs>/]names.npy
+#     data/embeddings/<model>/<playlist_tag>/<embed_cfg>/[<model_kwargs>/]meta.json
 #
 # `embed_cfg` encode UNIQUEMENT ce qui change les embeddings (sr, chunk_sec,
 # pooling, layer). Changer k/w/seuil de metrique ne touche donc pas ce cache.
-# `EMBED_VERSION` sert a invalider le cache quand la LOGIQUE d'embedding change
-# sans que `embed_cfg` change (ex. correction du decoupage des morceaux longs).
+# `model_kwargs` (optionnel) encode des options d'INFERENCE qui changent aussi
+# l'embedding (ex. `clap_pool`), mais hors `embed_cfg` pour ne pas invalider
+# les caches existants quand on ne touche pas a l'option. `EMBED_VERSION` sert
+# a invalider le cache quand la LOGIQUE d'embedding change sans que `embed_cfg`
+# ni `model_kwargs` ne changent (ex. correction du decoupage).
 
 # %% Cellule 1 - Imports
 from __future__ import annotations
@@ -85,6 +102,16 @@ EMBED_VERSION = 2  # incrementer pour invalider le cache apres changement de log
 # Ajouter ici toute nouvelle variante. `embed_cfg` sert de cle de cache :
 # deux modeles ne partagent jamais leur cache, et un changement de `embed_cfg`
 # (ou de `model_id`) invalide automatiquement l'ancien.
+#
+# `model_kwargs` (optionnel, defaut {}) : options d'INFERENCE qui ne changent
+# pas `embed_cfg` mais changent l'embedding produit (ex. le pooling CLAP). Une
+# valeur non vide ajoute un sous-dossier de cache dedie (`_model_kwargs_slug`)
+# sans invalider les autres modeles. Example pour diagnostiquer
+# `larger_clap_music` :
+#     "larger_clap_music": {
+#         ...,
+#         "model_kwargs": {"clap_pool": "mean_hidden"},
+#     }
 #
 # Notes :
 # - `sr` : taux d'echantillonnage attendu par le modele (librosa resample a la volee
@@ -463,16 +490,26 @@ _LOADERS = {
 
 
 def load_model(name):
-    """Charge (une seule fois) et renvoie le handle du modele."""
+    """Charge (une seule fois) et renvoie le handle du modele.
+
+    `handle["model_kwargs"]` est (re)injecte a chaque appel depuis
+    `MODELS[name]["model_kwargs"]`. Cela permet de basculer une option
+    d'inference (ex. `clap_pool`) entre deux appels sans recharger les poids.
+    """
     if name not in MODELS:
         raise KeyError(
             f"Modele inconnu : {name!r}. Disponibles : {available_models()}"
         )
+
+    model_kwargs = dict(MODELS[name].get("model_kwargs") or {})
+
     if name in _LOADED:
+        _LOADED[name]["model_kwargs"] = model_kwargs
         return _LOADED[name]
 
     print(f"Chargement de {name} ({MODELS[name]['model_id']})...")
     handle = _LOADERS[name](MODELS[name]["model_id"])
+    handle["model_kwargs"] = model_kwargs
     _LOADED[name] = handle
     print(f"  -> {name} charge sur {_device()}.")
     return handle
@@ -521,6 +558,45 @@ def _iter_chunks(y, chunk_len, pad=False, min_tail=None):
     return chunks
 
 
+_CLAP_POOLS = ("pooler", "mean_hidden")
+
+
+def _clap_pool_mean_hidden(model, inputs):
+    """Alternative au `pooler_output` pour CLAP.
+
+    Moyenne temporelle des hidden states du dernier layer, puis projection
+    `audio_projection` (meme tete que le `pooler_output` historique, mais
+    sans le pooling interne du checkpoint). Sert a diagnostiquer
+    `larger_clap_music` : si ses sims cosinus s'effondrent (>= 0.99) avec
+    `pooler_output` mais pas avec `mean_hidden`, le pooler est le maillon
+    faible. Sinon, le checkpoint lui-meme est en cause.
+    """
+    audio_model = getattr(model, "audio_model", None)
+    if audio_model is None:
+        raise RuntimeError(
+            "clap_pool='mean_hidden' : `model.audio_model` introuvable "
+            f"sur {type(model).__name__}."
+        )
+    audio_out = audio_model(**inputs, output_hidden_states=True)
+    hs = getattr(audio_out, "hidden_states", None)
+    if not hs:
+        raise RuntimeError(
+            "clap_pool='mean_hidden' : `audio_model` n'a pas renvoye de "
+            "`hidden_states` (verifier transformers >= 4.44)."
+        )
+    last = hs[-1]
+    if last.dim() != 3:
+        raise RuntimeError(
+            "clap_pool='mean_hidden' : hidden_states[-1] de dim "
+            f"{last.dim()} (attendu 3D (B, T, D))."
+        )
+    pooled = last.mean(dim=1)                  # (B, D_hidden)
+    proj = getattr(model, "audio_projection", None)
+    if proj is not None:
+        pooled = proj(pooled)                  # (B, D_proj)
+    return pooled
+
+
 def _embed_clap(handle, path, cfg):
     sr = int(cfg["sr"])
     chunk_len = int(cfg["chunk_sec"] * sr)
@@ -528,13 +604,25 @@ def _embed_clap(handle, path, cfg):
 
     processor, model = handle["processor"], handle["model"]
     device = _device()
+    pool_mode = str(
+        (handle.get("model_kwargs") or {}).get("clap_pool", "pooler")
+    ).lower()
+    if pool_mode not in _CLAP_POOLS:
+        raise ValueError(
+            f"clap_pool inconnu : {pool_mode!r} "
+            f"(attendu : {' / '.join(_CLAP_POOLS)})."
+        )
+
     embs = []
     for c in _iter_chunks(y, chunk_len, pad=False):
         inputs = processor(audio=c, sampling_rate=sr,
                            return_tensors="pt").to(device)
         with torch.no_grad():
-            out = model.get_audio_features(**inputs)
-        embs.append(_to_audio_vector(out).cpu().numpy()[0])
+            if pool_mode == "mean_hidden":
+                vec = _clap_pool_mean_hidden(model, inputs)
+            else:
+                vec = _to_audio_vector(model.get_audio_features(**inputs))
+        embs.append(vec.cpu().numpy()[0])
     return np.mean(embs, axis=0)
 
 
@@ -710,13 +798,13 @@ def _musicfm_features(model, x, layer):
     """Extrait un tenseur (B, T, D) ou (B, D) depuis MusicFM25Hz.
 
     - On essaie `get_latent` EN PREMIER : c'est la methode d'embedding
-    officielle et elle ne depend pas de `output_hidden_states`.
+      officielle et elle ne depend pas de `output_hidden_states`.
     - `forward(x, output_hidden_states=True)` est PROBLEMATIQUE sur certains
-    clones : `forward` oublie de propager `output_hidden_states` a
-    `get_latent`, puis fait `latents["hidden_states"]` -> KeyError. On le
-    garde en dernier recours uniquement.
+      clones : `forward` oublie de propager `output_hidden_states` a
+      `get_latent`, puis fait `latents["hidden_states"]` -> KeyError. On le
+      garde en dernier recours uniquement.
     - On evite `get_mse` : c'est la loss d'entrainement (RVQ), qui exige
-    `quantizer_melspec_2048` non initialise ici.
+      `quantizer_melspec_2048` non initialise ici.
     """
     attempts = (
         ("get_latent(x, layer=...)", lambda: model.get_latent(x, layer=layer)),
@@ -811,17 +899,28 @@ def _cfg_slug(cfg):
     return "_".join(f"{k}{cfg[k]}" for k in sorted(cfg))
 
 
+def _model_kwargs_slug(model_name):
+    """Suffixe de cache derive de `model_kwargs` (vide si aucun)."""
+    kw = MODELS[model_name].get("model_kwargs") or {}
+    if not kw:
+        return ""
+    return "_".join(f"{k}{kw[k]}" for k in sorted(kw))
+
+
 def cache_dir(model_name, playlist_tag):
     cfg = MODELS[model_name]["embed_cfg"]
-    return EMBED_ROOT / model_name / playlist_tag / _cfg_slug(cfg)
+    base = EMBED_ROOT / model_name / playlist_tag / _cfg_slug(cfg)
+    mk = _model_kwargs_slug(model_name)
+    return base / mk if mk else base
 
 
 def get_embeddings(model_name, wav_dir, playlist_tag, force=False):
     """Retourne (embeddings L2-normalisees, noms) pour un modele et une playlist.
 
     - Reutilise le cache disque si `meta.json` correspond au modele, a
-      `embed_cfg` et a `EMBED_VERSION`. Changer de playlist ou d'`embed_cfg`
-      -> recalcul ; changer de metrique -> NON (on relit le cache).
+      `embed_cfg`, a `model_kwargs` et a `EMBED_VERSION`. Changer de playlist,
+      d'`embed_cfg` ou de `model_kwargs` -> recalcul pour CE modele uniquement ;
+      changer de metrique -> NON (on relit le cache).
     - `force=True` recalcule et ecrase le cache.
     """
     if model_name not in MODELS:
@@ -837,8 +936,10 @@ def get_embeddings(model_name, wav_dir, playlist_tag, force=False):
     if not force and emb_file.exists() and names_file.exists() and meta_file.exists():
         meta = json.loads(meta_file.read_text())
         expected_cfg = MODELS[model_name]["embed_cfg"]
+        expected_kw = MODELS[model_name].get("model_kwargs") or {}
         if (meta.get("model_id") == MODELS[model_name]["model_id"]
                 and meta.get("embed_cfg") == expected_cfg
+                and (meta.get("model_kwargs") or {}) == expected_kw
                 and meta.get("version") == EMBED_VERSION):
             embeddings = np.load(emb_file)
             names = list(np.load(names_file))
@@ -872,6 +973,7 @@ def get_embeddings(model_name, wav_dir, playlist_tag, force=False):
         "model_name": model_name,
         "model_id": MODELS[model_name]["model_id"],
         "embed_cfg": cfg,
+        "model_kwargs": MODELS[model_name].get("model_kwargs") or {},
         "version": EMBED_VERSION,
         "dim": int(embeddings.shape[1]),
         "n_tracks": int(embeddings.shape[0]),

@@ -11,9 +11,9 @@
 # Pipeline :
 #   1. `data_prep.ensure_wavs` garantit les WAV (idempotent, deja convertis).
 #   2. `model_zoo.get_embeddings` calcule OU recharge depuis le cache. Le cache
-#      est cle par (modele, playlist, embed_cfg, version) : changer de playlist,
-#      d'hyperparametre d'embedding ou de logique d'embedding recalcule ;
-#      changer de metrique NON.
+#      est cle par (modele, playlist, embed_cfg, model_kwargs, version) :
+#      changer de playlist, d'hyperparametre d'embedding, d'option de pooling
+#      ou de logique d'embedding recalcule CE modele ; changer de metrique NON.
 #   3. Rapport de geometrie par modele + tableau comparatif.
 #   4. Selection du modele a explorer visuellement.
 #   5. Diagnostics `larger_clap_music` (cellule 8, sans recalcul).
@@ -59,6 +59,12 @@ MODELS_TO_TEST = [
 
 FORCE_RECOMPUTE = False             # True = recalcule les embeddings
 FREE_MODEL_AFTER_EMBED = True       # libere la RAM/VRAM apres chaque modele
+
+# Pour tester un pooling CLAP alternatif sans invalider les autres caches,
+# ajouter `"model_kwargs": {"clap_pool": "mean_hidden"}` au modele concerne
+# dans `model_zoo.MODELS`, ou basculer dynamiquement (voir cellule 8,
+# `clap_pool_ablation`). Une valeur non vide cree un sous-dossier de cache
+# dedie, donc les autres modeles ne sont pas affectes.
 
 
 # %% Cellule 3 - Verification du registre de modeles
@@ -162,16 +168,17 @@ display(build_explorer(results))
 #
 # Tous les diagnostics ci-dessous lisent UNIQUEMENT `results[...]["sim"]`,
 # qui est deja en memoire, ou recharge en un `np.load()` depuis le cache
-# disque. AUCUN forward, AUCUNE conversion, AUCUN telechargement de poids.
-# Le message "[cache] ..." imprime au chargement le confirme.
+# disque. AUCUN forward, AUCUNE conversion, AUCUN telechargement de poids,
+# sauf pour les etapes 1 et 2 ci-dessous (ablation et probe), explicites.
 #
-# Niveaux fournis par `clap_diagnostics` :
+# Etapes sur `larger_clap_music` :
 #   - Niveau 1 (instantané)          : sims, hubness, rang effectif, gap genre
 #   - Niveau 2 (~5 s)                : diff de config entre les deux CLAP
-#   - Niveau 3 (~1-2 min / modele)   : probe cible sur 2-4 morceaux
+#   - Étape 1 (~30 s)                : ablation pooling pooler vs mean_hidden
+#   - Étape 2 (~2-3 min / modele)    : probe cible sur 2-4 paires
 #
-# Niveau 1 suffit pour le diagnostic principal. Niveaux 2 et 3 en commentaire
-# en bas, a activer seulement si le niveau 1 ne suffit pas.
+# Niveau 1 suffit pour le diagnostic principal. Les etapes ci-dessous en
+# commentaire/actives en bas, a lancer dans l'ordre.
 
 import clap_diagnostics as diag
 
@@ -210,10 +217,26 @@ except NameError:
 # _diagnostics = diag.run_all_instant(_results, show_matrix=True)
 
 # --- Niveau 2 (optionnel) : diff de config CLAP, ~5 s, aucun poids charge ---
-diag.clap_config_diff()
+# diag.clap_config_diff()
 
-# --- Niveau 3 (optionnel) : probe cible, ~1-2 min / modele ---
 _wav_dir, _ = ensure_wavs(PLAYLIST_NAME, SUBDIRS)
+
+# === Étape 1 (~30 s) : ablation pooling sur `larger_clap_music` ===
+# Compare `pooler` vs `mean_hidden` sur ~12 morceaux, sans ecriture cache
+# ni modification permanente de `MODELS` (la config est restauree en sortie).
+_ablation = diag.clap_pool_ablation(
+    model_name="larger_clap_music", wav_dir=_wav_dir, n_tracks=12)
+diag.clap_pool_ablation_report(_ablation)
+
+# === Étape 2 (~2-3 min) : probe sur ~4 paires / modele ===
+# Pour tester `mean_hidden` ici, basculer temporairement avant de relancer :
+#     from model_zoo import MODELS
+#     MODELS["larger_clap_music"]["model_kwargs"] = {"clap_pool": "mean_hidden"}
+# Pour rendre le fix permanent, declarer
+#     "model_kwargs": {"clap_pool": "mean_hidden"}
+# dans la definition de `larger_clap_music` (model_zoo.py) et relancer la
+# cellule 5 avec FORCE_RECOMPUTE=True (un sous-dossier de cache dedie sera
+# cree, sans toucher aux autres modeles).
 _probe = diag.probe_forward(
     models=("clap", "larger_clap_music"),
     wav_dir=_wav_dir, n_pairs=4)

@@ -17,10 +17,11 @@
 #    `nb_max_frames`, `hop_length`, `padding`, `truncation`, `fmin`/
 #    `fmax`...) qui expliquent un effondrement avec le pipeline actuel.
 #
-# 3. **Probe ciblé (optionnel, ~1-2 min/modèle)** : forward de `n_pairs`
-#    paires de morceaux choisies au hasard. Aucune sauvegarde disque.
-#    Permet de comparer le comportement brut des deux modèles sur les
-#    MÊMES morceaux, sans recalculer 60 embeddings.
+# 3. **Probe / ablation ciblé(e) (optionnel)** : forward de quelques
+#    morceaux choisies au hasard. Aucune sauvegarde disque.
+#    - `probe_forward` : compare deux modèles sur les MÊMES morceaux.
+#    - `clap_pool_ablation` : compare deux poolings (`pooler` vs
+#      `mean_hidden`) sur le MÊME modèle, sans modifier `MODELS` ni le cache.
 #
 # Règle d'or : on ne recalcule JAMAIS le cache d'embeddings pour un
 # diagnostic. Les fonctions ci-dessous n'écrivent rien sur disque et ne
@@ -40,8 +41,9 @@ __all__ = [
     "run_all_instant",
     # Niveau 2
     "clap_config_diff",
-    # Niveau 3
+    # Niveau 3 / ablation
     "probe_forward", "probe_report",
+    "clap_pool_ablation", "clap_pool_ablation_report",
 ]
 
 
@@ -367,7 +369,9 @@ def probe_forward(models=("clap", "larger_clap_music"),
         if model_name not in MODELS:
             print(f"[skip] {model_name} inconnu")
             continue
-        print(f"[probe] {model_name} sur {len(probe_wavs)} morceaux...")
+        kw = MODELS[model_name].get("model_kwargs") or {}
+        label = model_name + (f" {kw}" if kw else "")
+        print(f"[probe] {label} sur {len(probe_wavs)} morceaux...")
         handle = load_model(model_name)
         cfg = MODELS[model_name]["embed_cfg"]
         embed_fn = _EMBEDDERS[model_name]
@@ -393,3 +397,74 @@ def probe_report(probe_out):
           "sur des paires de genres très différents (ex. Rock vs City Pop) "
           "alors que `clap` distingue clairement, le problème est bien "
           "dans le checkpoint / le preprocessing, pas dans ton pipeline.")
+
+
+# %% Cellule 9 - Ablation pooling CLAP (pooler vs mean_hidden)
+def clap_pool_ablation(model_name="larger_clap_music", wav_dir=None,
+                       n_tracks=12, seed=0):
+    """Compare en mémoire `pooler` vs `mean_hidden` sur un sous-ensemble.
+
+    - Ne modifie PAS `MODELS` durablement ni le cache disque.
+    - Charge le modèle une seule fois, bascule `handle["model_kwargs"]` a la
+      volee (cf. `model_zoo._embed_clap`), restaure en sortie.
+    - Renvoie `{pool: (names, sim)}`.
+
+    Idéal comme « étape 1 (~30 s) » : si `mean_hidden` ecrase moins les sims
+    que `pooler`, la tete de pooling du checkpoint `larger_clap_music` est
+    bien le maillon faible.
+    """
+    from pathlib import Path
+    from model_zoo import MODELS, _EMBEDDERS, load_model
+
+    if model_name not in ("clap", "larger_clap_music"):
+        raise ValueError(
+            "clap_pool_ablation : seulement 'clap' ou 'larger_clap_music' "
+            f"(recu {model_name!r})."
+        )
+    if wav_dir is None:
+        raise ValueError("passer wav_dir=... (résultat de ensure_wavs)")
+
+    wav_files = sorted(Path(wav_dir).glob("*.wav"))
+    if not wav_files:
+        raise FileNotFoundError(f"Aucun WAV dans {wav_dir}")
+
+    rng = np.random.default_rng(seed)
+    n = min(int(n_tracks), len(wav_files))
+    idx = sorted(int(i) for i in rng.choice(len(wav_files), size=n, replace=False))
+    wavs = [wav_files[i] for i in idx]
+
+    handle = load_model(model_name)                 # poids charges une fois
+    cfg = MODELS[model_name]["embed_cfg"]
+    embed_fn = _EMBEDDERS[model_name]
+    original_kw = dict(handle.get("model_kwargs") or {})
+
+    out = {}
+    try:
+        for pool in ("pooler", "mean_hidden"):
+            handle["model_kwargs"] = {**original_kw, "clap_pool": pool}
+            embs = np.stack([embed_fn(handle, w, cfg) for w in wavs])
+            embs /= np.linalg.norm(embs, axis=1, keepdims=True) + 1e-9
+            out[pool] = ([w.stem for w in wavs], embs @ embs.T)
+    finally:
+        handle["model_kwargs"] = original_kw
+    return out
+
+
+def clap_pool_ablation_report(ablation_out):
+    """Trace le tableau récap de `clap_pool_ablation`."""
+    print("\n=== ablation pooling CLAP (sous-ensemble) ===")
+    print(f"{'pool':12s} {'n':>3s} {'min':>8s} {'mean':>8s} "
+          f"{'std':>8s} {'range':>8s}")
+    for pool, (names, S) in ablation_out.items():
+        off = off_diagonal(S)
+        if off.size == 0:
+            continue
+        print(f"{pool:12s} {len(names):3d} {off.min():8.3f} "
+              f"{off.mean():8.3f} {off.std():8.3f} "
+              f"{off.max() - off.min():8.3f}")
+    print("\nLecture : si `mean_hidden` fait baisser la moyenne et élargit "
+          "`range` par rapport à `pooler`, la tête de pooling est bien le "
+          "maillon faible. Si les deux restent écrasés (>0.99), le collapse "
+          "est dans l'encodeur ou le checkpoint (pas dans le pooling) : "
+          "changer de checkpoint ou accepter `larger_clap_music` comme "
+          "réellement peu discriminant.")
