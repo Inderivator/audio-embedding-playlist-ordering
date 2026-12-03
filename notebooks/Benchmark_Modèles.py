@@ -207,15 +207,15 @@ except NameError:
     print(f"resultats charges depuis le cache : {list(_results)}")
 
 # --- Niveau 1 : diagnostics instantanes ---
-_diagnostics = diag.run_all_instant(_results, show_matrix=True)
+# _diagnostics = diag.run_all_instant(_results, show_matrix=True)
 
 # --- Niveau 2 (optionnel) : diff de config CLAP, ~5 s, aucun poids charge ---
-# diag.clap_config_diff()
+diag.clap_config_diff()
 
 # --- Niveau 3 (optionnel) : probe cible, ~1-2 min / modele ---
-# _wav_dir, _ = ensure_wavs(PLAYLIST_NAME, SUBDIRS)
-# _probe = diag.probe_forward(
-#     models=("clap", "larger_clap_music"),
-#     wav_dir=_wav_dir, n_pairs=4)
-# diag.probe_report(_probe)
+_wav_dir, _ = ensure_wavs(PLAYLIST_NAME, SUBDIRS)
+_probe = diag.probe_forward(
+    models=("clap", "larger_clap_music"),
+    wav_dir=_wav_dir, n_pairs=4)
+diag.probe_report(_probe)
 # %%
