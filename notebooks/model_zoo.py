@@ -212,6 +212,12 @@ def _patch_easydict_attn():
     l'attribut est absent, et on laisse le reste du comportement d'EasyDict
     intact. Idempotent : sur transformers < 4.48, ce patch ne sert a rien
     mais ne gene pas (l'attribut n'est simplement jamais lu).
+
+    ATTENTION : certaines versions d'`easydict` n'exposent PAS `__getattr__`
+    en tant qu'attribut de classe (l'acces direct leve AttributeError). On
+    passe donc par `getattr(..., None)` et on fournit un fallback coherent
+    (lookup dans le dict, sinon AttributeError) quand la methode d'origine
+    est absente.
     """
     try:
         from easydict import EasyDict
@@ -221,7 +227,8 @@ def _patch_easydict_attn():
     if getattr(EasyDict, "_playlist_attn_patched", False):
         return
 
-    orig_getattr = EasyDict.__getattr__
+    # Ne leve JAMAIS AttributeError : renvoie None si `__getattr__` n'existe pas.
+    orig_getattr = getattr(EasyDict, "__getattr__", None)
 
     def _getattr(self, name):
         if name == "_attn_implementation":
@@ -229,7 +236,14 @@ def _patch_easydict_attn():
                 return self[name]
             except KeyError:
                 return "eager"
-        return orig_getattr(self, name)
+        if orig_getattr is not None:
+            return orig_getattr(self, name)
+        try:
+            return self[name]
+        except KeyError:
+            raise AttributeError(
+                f"{type(self).__name__!r} object has no attribute {name!r}"
+            )
 
     EasyDict.__getattr__ = _getattr
     EasyDict._playlist_attn_patched = True
@@ -680,14 +694,15 @@ def _embed_musicfm(handle, path, cfg):
     for c in _iter_chunks(y, chunk_len, pad=True,
                         min_tail=int(cfg["sr"] * 1.0)):
         x = torch.from_numpy(c).float().unsqueeze(0).to(device)
-        hidden = _musicfm_features(model, x, layer)
+        with torch.no_grad():                        # <-- requis : sinon
+            hidden = _musicfm_features(model, x, layer)  # grad -> .numpy() KO
         if hidden.dim() == 3:
             hidden = hidden.mean(dim=1)           # (B, D)
         elif hidden.dim() != 2:
             raise TypeError(
                 f"MusicFM : sortie de dim {hidden.dim()} "
                 f"(shape={tuple(hidden.shape)}) - attendu 2D/3D.")
-        embs.append(hidden.cpu().numpy()[0])
+        embs.append(hidden.detach().cpu().numpy()[0])  # `.detach()` ceinture-bretelles
     return np.mean(embs, axis=0)
 
 
