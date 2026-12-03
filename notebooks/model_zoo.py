@@ -179,62 +179,54 @@ def _load_via_auto_map(model_id):
 
 
 def _load_muq(model_id):
-    """MuQ : plusieurs strategies de chargement, du plus officiel au fallback.
-
-    1. `AutoModel.from_pretrained(..., trust_remote_code=True)` (voie doc).
-    2. `auto_map` inspecte manuellement (corrige "Unrecognized model ...").
-    3. paquet officiel `muq` (`pip install muq`) en dernier recours.
-    """
-    from transformers import Wav2Vec2FeatureExtractor
-
-    model = None
     errors = []
 
+    # Seul chemin fiable : le paquet pip `muq` (le config.json du repo HF
+    # n'a ni `model_type` ni `auto_map` -> AutoModel/AutoConfig refusent).
     try:
-        from transformers import AutoModel
-
-        model = AutoModel.from_pretrained(model_id, trust_remote_code=True)
+        from muq import MuQ
+        model = MuQ.from_pretrained(model_id).to(_device()).eval()
+        processor = _load_muq_processor(model_id)
+        print("  [muq] charge via le paquet pip")
+        return {"model": model, "processor": processor}
     except Exception as e:
-        errors.append(f"AutoModel: {e!r}")
+        errors.append(f"pip muq: {e!r}")
 
-    if model is None:
-        try:
-            model = _load_via_auto_map(model_id)
-        except Exception as e:
-            errors.append(f"auto_map: {e!r}")
+    detail = "\n".join(f"  - {e}" for e in errors)
+    raise RuntimeError(
+        f"Impossible de charger MuQ ({model_id}). Tentatives :\n{detail}\n"
+        "Verifie :\n"
+        "  python -c \"from muq import MuQ; print(MuQ)\"\n"
+        "  pip install -U muq  (necessite reseau)\n"
+    )
 
-    if model is None:
-        try:
-            from muq import MuQ  # paquet officiel (pip install muq)
 
-            model = MuQ.from_pretrained(model_id)
-        except Exception as e:
-            errors.append(f"paquet muq: {e!r}")
-
-    if model is None:
-        detail = "\n".join(f"  - {e}" for e in errors)
-        raise RuntimeError(
-            f"Impossible de charger MuQ ({model_id}). Tentatives :\n{detail}\n"
-            "Correctifs possibles :\n"
-            "  1) pip install -U 'transformers>=4.44'  (le code custom MuQ "
-            "necessite souvent une version recente)\n"
-            "  2) pip install muq                      (paquet officiel, "
-            "utilise en dernier recours)\n"
-            "  3) verifier l'acces au repo HuggingFace "
-            "(modele parfois 'gated')."
-        )
-
-    model = model.to(_device()).eval()
+def _load_muq_processor(model_id):
+    """Renvoie un processor (ou None). Aucune dependance obligatoire : si
+    tout echoue, `_embed_muq` fait la normalisation zero-mean/unit-variance
+    manuellement, ce qui est suffisant pour MuQ (wav2vec2-like)."""
     try:
-        processor = Wav2Vec2FeatureExtractor.from_pretrained(
+        from muq import MuQProcessor
+        return MuQProcessor.from_pretrained(model_id)
+    except Exception:
+        pass
+
+    try:
+        from transformers import AutoFeatureExtractor
+        return AutoFeatureExtractor.from_pretrained(
             model_id, trust_remote_code=True)
     except Exception:
-        from transformers import AutoProcessor
+        pass
 
-        processor = AutoProcessor.from_pretrained(
+    try:
+        from transformers import Wav2Vec2FeatureExtractor
+        return Wav2Vec2FeatureExtractor.from_pretrained(
             model_id, trust_remote_code=True)
-    return {"model": model, "processor": processor}
+    except Exception:
+        pass
 
+    print("  [muq] aucun processor utilisable -> normalisation manuelle.")
+    return None
 
 def _musicfm_candidates():
     """Dossiers ou chercher un clone local du depot `musicfm`.
@@ -309,17 +301,12 @@ def _clone_musicfm():
 
 
 def _import_musicfm():
-    """Importe `MusicFM25Hz` depuis le paquet `musicfm`.
+    """Importe MusicFM25Hz quelque soit la structure du clone local.
 
-    Le depot n'a ni setup.py ni pyproject.toml : `pip install git+...` echoue.
-    On gere donc trois cas :
-      1. le paquet est deja importable (installe a la main / copie dans
-         site-packages) ;
-      2. un clone local existe (`third_party/musicfm` ou `musicfm/`) : on
-         l'ajoute au sys.path puis on reessaie ;
-      3. aucun clone : on tente un CLONE AUTOMATIQUE dans third_party/musicfm.
-    Si rien ne marche, on remonte l'erreur d'import RELLE (qui dit par exemple
-    qu'`einops` ou `torchaudio` manque) en plus des instructions.
+    Le repo minzwon/musicfm a deux arborescences selon le commit :
+    - ancienne : musicfm/model/musicfm_25hz.py   (sous-paquet 'musicfm')
+    - actuelle : model/musicfm_25hz.py           (flat, sanity check = ton clone)
+    On essaie les combinaisons (sys.path, nom de module) dans l'ordre.
     """
     candidates = list(_musicfm_candidates())
     if not candidates:
@@ -327,26 +314,38 @@ def _import_musicfm():
         if cloned is not None:
             candidates = [cloned]
 
+    combos = [(None, "musicfm.model.musicfm_25hz")]  # déjà installé (pip)
+    for repo in candidates:
+        combos += [
+            (str(repo),         "model.musicfm_25hz"),        # flat
+            (str(repo),         "musicfm.model.musicfm_25hz"),# flat mais nommé musicfm
+            (str(repo.parent),  "musicfm.model.musicfm_25hz"),# ancienne structure
+        ]
+
     last_err = None
-    for cand in [None, *candidates]:
-        if cand is not None and str(cand) not in sys.path:
-            sys.path.insert(0, str(cand))
+    for path, modname in combos:
+        # nettoie un import partiel précédent pour ne pas polluer les essais
+        for key in list(sys.modules):
+            if key == "musicfm" or key.startswith(("musicfm.", "model.", "modules.")):
+                del sys.modules[key]
+        if path is not None and path not in sys.path:
+            sys.path.insert(0, path)
         try:
-            mod = importlib.import_module("musicfm.model.musicfm_25hz")
+            mod = importlib.import_module(modname)
+            print(f"[musicfm] importe {modname!r} (sys.path={path!r})")
             return mod.MusicFM25Hz
         except (ImportError, ModuleNotFoundError) as e:
             last_err = e
 
+    detail = "\n".join(f"  - {m} (path={p})" for p, m in combos)
     raise ImportError(
-        "MusicFM est introuvable. Le depot officiel n'etant pas packagé, "
-        "`pip install git+https://github.com/minzwon/musicfm.git` ne peut pas "
-        "fonctionner (ni setup.py ni pyproject.toml). Fais :\n"
-        "    git clone https://github.com/minzwon/musicfm.git third_party/musicfm\n"
-        "    pip install einops                     # dependance Python\n"
-        "    pip install torchaudio                 # doit MATCHER ta version de torch\n"
-        "model_zoo tente deja un clone automatique dans third_party/musicfm et "
-        "ajoute le dossier au sys.path tout seul.\n"
-        f"Cause du dernier echec d'import : {last_err!r}"
+        "MusicFM introuvable. Le repo minzwon/musicfm est en structure FLAT "
+        "(model/ et modules/ a la racine). Tentatives effectuees :\n"
+        f"{detail}\n"
+        f"Dernier echec : {last_err!r}\n"
+        "Verifie :\n"
+        "  dir third_party\\musicfm\\model\\musicfm_25hz.py\n"
+        "  pip show torchaudio einops\n"
     ) from last_err
 
 
@@ -355,7 +354,7 @@ def _load_musicfm(model_id):
     MusicFM25Hz = _import_musicfm()
     from huggingface_hub import hf_hub_download
 
-    model_path = hf_hub_download(repo_id=model_id, filename="pretrained_0423.pt")
+    model_path = hf_hub_download(repo_id=model_id, filename="pretrained_msd.pt")
     stat_path = hf_hub_download(repo_id=model_id, filename="msd_stats.json")
     model = (
         MusicFM25Hz(
@@ -417,12 +416,12 @@ def _to_audio_vector(out):
     )
 
 
-def _iter_chunks(y, chunk_len, pad=False):
-    """Decoupe `y` en morceaux de `chunk_len` echantillons.
+def _iter_chunks(y, chunk_len, pad=False, min_tail=None):
+    """Découpe `y` en morceaux de `chunk_len` échantillons.
 
-    - `pad=False` : le dernier morceau peut etre plus court (CLAP, MERT).
-    - `pad=True`  : le dernier morceau est complete par des zeros pour les
-      modeles a fenetre FIXE (MuQ, MusicFM, 30 s). Ne jette JAMAIS la queue.
+    `min_tail` : si le dernier morceau fait moins que ce seuil (en échantillons),
+    il est JETÉ (pas de zero-padding pathologique qui ferait crasher les
+    convs des feature extractors wav2vec2-like).
     """
     if len(y) <= chunk_len:
         c = y
@@ -430,6 +429,8 @@ def _iter_chunks(y, chunk_len, pad=False):
             c = np.pad(c, (0, chunk_len - len(c)), mode="constant")
         return [c]
     chunks = [y[i:i + chunk_len] for i in range(0, len(y), chunk_len)]
+    if min_tail is not None and len(chunks) > 1 and len(chunks[-1]) < min_tail:
+        chunks.pop()
     if pad and len(chunks[-1]) < chunk_len:
         chunks[-1] = np.pad(
             chunks[-1], (0, chunk_len - len(chunks[-1])), mode="constant")
@@ -452,16 +453,9 @@ def _embed_clap(handle, path, cfg):
         embs.append(_to_audio_vector(out).cpu().numpy()[0])
     return np.mean(embs, axis=0)
 
+def _embed_hidden_states(handle, path, cfg, pad, min_tail=None):
+    import inspect as _inspect
 
-def _embed_hidden_states(handle, path, cfg, pad):
-    """Pattern generique : waveform -> processor -> hidden_states[layer] -> mean.
-
-    Utilise par MERT (pad=False) et MuQ (pad=True, fenetre 30 s).
-
-    Certains forwards custom (MERT, MuQ) n'honorent PAS `output_hidden_states`
-    et renvoient `hidden_states=None` ; on retombe alors sur `last_hidden_state`
-    (identique a `hidden_states[-1]`, donc au comportement de `layer=-1`).
-    """
     sr = int(cfg["sr"])
     chunk_len = int(cfg["chunk_sec"] * sr)
     layer = int(cfg.get("layer", -1))
@@ -469,41 +463,131 @@ def _embed_hidden_states(handle, path, cfg, pad):
 
     processor, model = handle["processor"], handle["model"]
     device = _device()
+
+    # Le processor peut produire `input_values` alors que `model.forward`
+    # attend un autre nom (ex. MuQ attend `x`). On detecte le bon nom une
+    # seule fois et on renomme a la volee si besoin.
+    input_arg = None
+    try:
+        sig = _inspect.signature(model.forward)
+        skip = {"self", "output_hidden_states", "return_dict",
+                "padding_mask", "attention_mask", "mask_time_indices"}
+        for pname, p in sig.parameters.items():
+            if pname in skip:
+                continue
+            if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY):
+                input_arg = pname
+                break
+    except (ValueError, TypeError):
+        pass
+
     embs = []
-    for c in _iter_chunks(y, chunk_len, pad=pad):
-        inputs = processor(c, sampling_rate=sr,
-                           return_tensors="pt").to(device)
+    for c in _iter_chunks(y, chunk_len, pad=pad, min_tail=min_tail):
+        inputs = processor(c, sampling_rate=sr, return_tensors="pt").to(device)
+        if (input_arg and input_arg != "input_values"
+                and "input_values" in inputs):
+            inputs = dict(inputs)
+            inputs[input_arg] = inputs.pop("input_values")
         with torch.no_grad():
             try:
                 out = model(**inputs, output_hidden_states=True)
-            except TypeError:
-                # forward custom qui n'accepte pas l'argument explicite.
+            except (TypeError, ValueError):
                 out = model(**inputs)
 
-        hidden_states = getattr(out, "hidden_states", None)
-        if hidden_states is not None:
-            vec = hidden_states[layer]             # (1, T, D)
-        else:
-            vec = getattr(out, "last_hidden_state", None)
-            if vec is None:
-                raise TypeError(
-                    f"Sortie de modele {type(out)} sans `hidden_states` ni "
-                    "`last_hidden_state` : embedding impossible."
-                )
-            if layer not in (-1, None):
-                print(f"  [warn] hidden_states indisponible pour ce modele ; "
-                      f"layer {layer} ignore -> last_hidden_state.")
+        vec = _select_hidden(out, layer)          # (1, T, D)
         embs.append(vec.mean(dim=1).cpu().numpy()[0])
     return np.mean(embs, axis=0)
 
+def _select_hidden(out, layer):
+    """Ramene une sortie de modele a un tenseur (1, T, D)."""
+    if torch.is_tensor(out):
+        return out
+    hs = getattr(out, "hidden_states", None)
+    if hs is not None:
+        idx = layer if -len(hs) <= layer < len(hs) else len(hs) - 1
+        return hs[idx]
+    lhs = getattr(out, "last_hidden_state", None)
+    if lhs is not None:
+        if layer not in (-1, None):
+            print(f"  [warn] hidden_states indisponible ; layer {layer} ignore.")
+        return lhs
+    if isinstance(out, dict):
+        for k in ("hidden_states", "last_hidden_state", "x"):
+            if k in out and out[k] is not None:
+                return _select_hidden(out[k], layer)
+        vals = list(out.values())
+        idx = layer if 0 <= layer < len(vals) else len(vals) - 1
+        return _select_hidden(vals[idx], layer)
+    if isinstance(out, (tuple, list)):
+        idx = layer if 0 <= layer < len(out) else len(out) - 1
+        return _select_hidden(out[idx], layer)
+    raise TypeError(
+        f"Sortie de modele {type(out)} sans `hidden_states` ni "
+        "`last_hidden_state` : embedding impossible."
+    )
+
 
 def _embed_mert(handle, path, cfg):
-    return _embed_hidden_states(handle, path, cfg, pad=False)
+    # 1 s = 24 000 samples >> tout kernel de la feature extractor wav2vec2
+    return _embed_hidden_states(handle, path, cfg, pad=True, min_tail=int(cfg["sr"] * 1.0))
 
 
 def _embed_muq(handle, path, cfg):
-    return _embed_hidden_states(handle, path, cfg, pad=True)
+    sr = int(cfg["sr"])
+    chunk_len = int(cfg["chunk_sec"] * sr)
+    layer = int(cfg.get("layer", -1))
+    y, _ = librosa.load(str(path), sr=sr, mono=True)
 
+    model = handle["model"]
+    processor = handle.get("processor")
+    device = _device()
+
+    embs = []
+    for c in _iter_chunks(y, chunk_len, pad=True, min_tail=int(sr * 1.0)):
+        if processor is not None:
+            try:
+                inputs = processor(
+                    c, sampling_rate=sr, return_tensors="pt")
+                # On prend le 1er tenseur (input_values / input_features)
+                # et on l'envoie POSITIONNELLEMENT : `MuQ.forward` n'aime
+                # ni `input_values` ni `x` en kwarg selon les versions.
+                x = next(iter(inputs.values())).to(device)
+            except Exception:
+                x = None
+        else:
+            x = None
+
+        if x is None:
+            cc = c.astype(np.float32)
+            cc = (cc - cc.mean()) / (cc.std() + 1e-7)
+            x = torch.from_numpy(cc).float().unsqueeze(0).to(device)
+
+        with torch.no_grad():
+            out = _call_muq_forward(model, x)
+
+        vec = _select_hidden(out, layer)          # (1, T, D)
+        embs.append(vec.mean(dim=1).cpu().numpy()[0])
+    return np.mean(embs, axis=0)
+
+def _call_muq_forward(model, x):
+    """Plusieurs conventions d'appel : la signature de MuQ.forward varie
+    selon la version du paquet pip. On essaie `x` positionnel d'abord,
+    puis le kwarg `input_values` (au cas ou)."""
+    attempts = (
+        lambda: model(x, output_hidden_states=True),
+        lambda: model(x),
+        lambda: model(input_values=x),
+    )
+    last_err = None
+    for fn in attempts:
+        try:
+            return fn()
+        except (TypeError, ValueError, KeyError) as e:
+            last_err = e
+    raise RuntimeError(
+        "MuQ : aucun appel de forward n'a fonctionne. "
+        f"Derniere erreur : {last_err!r}"
+    )
 
 def _embed_musicfm(handle, path, cfg):
     sr = int(cfg["sr"])
@@ -514,12 +598,107 @@ def _embed_musicfm(handle, path, cfg):
     model = handle["model"]
     device = _device()
     embs = []
-    for c in _iter_chunks(y, chunk_len, pad=True):
+    for c in _iter_chunks(y, chunk_len, pad=True,
+                        min_tail=int(cfg["sr"] * 1.0)):
         x = torch.from_numpy(c).float().unsqueeze(0).to(device)
-        with torch.no_grad():
-            hidden = model.get_features(x, layer=layer)  # (1, T, D)
-        embs.append(hidden.mean(dim=1).cpu().numpy()[0])
+        hidden = _musicfm_features(model, x, layer)
+        if hidden.dim() == 3:
+            hidden = hidden.mean(dim=1)           # (B, D)
+        elif hidden.dim() != 2:
+            raise TypeError(
+                f"MusicFM : sortie de dim {hidden.dim()} "
+                f"(shape={tuple(hidden.shape)}) - attendu 2D/3D.")
+        embs.append(hidden.cpu().numpy()[0])
     return np.mean(embs, axis=0)
+
+
+def _musicfm_features(model, x, layer):
+    """Extrait un tenseur (B, T, D) ou (B, D) depuis MusicFM25Hz.
+
+    - On essaie `get_latent` EN PREMIER : c'est la methode d'embedding
+    officielle et elle ne depend pas de `output_hidden_states`.
+    - `forward(x, output_hidden_states=True)` est PROBLEMATIQUE sur certains
+    clones : `forward` oublie de propager `output_hidden_states` a
+    `get_latent`, puis fait `latents["hidden_states"]` -> KeyError. On le
+    garde en dernier recours uniquement.
+    - On evite `get_mse` : c'est la loss d'entrainement (RVQ), qui exige
+    `quantizer_melspec_2048` non initialise ici.
+    """
+    attempts = (
+        ("get_latent(x, layer=...)", lambda: model.get_latent(x, layer=layer)),
+        ("get_latent(x)", lambda: model.get_latent(x)),
+        ("forward(x, output_hidden_states=True)",
+        lambda: model(x, output_hidden_states=True)),
+        ("forward(x)", lambda: model(x)),
+        ("get_predictions(x)", lambda: model.get_predictions(x)),
+    )
+
+    last_err = None
+    for _, call in attempts:
+        try:
+            out = call()
+        except Exception as e:                # on veut laisser passer tout
+            last_err = e
+            continue
+        try:
+            return _musicfm_to_tensor(out, layer)
+        except Exception as e:
+            last_err = e
+            continue
+
+    methods = [m for m in dir(model)
+            if not m.startswith("_") and callable(getattr(model, m, None))]
+    raise RuntimeError(
+        "MusicFM : aucune methode d'extraction n'a fonctionne. "
+        f"Methodes dispo sur le modele : {methods}\n"
+        f"Derniere erreur : {last_err!r}"
+    )
+
+def _musicfm_to_tensor(out, layer):
+    """Ramene une sortie MusicFM a un tenseur 2D/3D.
+
+    Ordre volontaire : d'abord les MODELOUTPUT (attributs typés), puis les
+    dicts (avec acces cle `hidden_states` / `last_hidden_state`), puis les
+    tuples/lists. Ainsi un `ModelOutput` HF est traite AVANT sa branche
+    `isinstance(..., dict)` (car `ModelOutput` herite d'`OrderedDict`).
+    """
+    if torch.is_tensor(out):
+        return out
+
+    # 1) ModelOutput-like : attributs typés
+    hs = getattr(out, "hidden_states", None)
+    if hs is not None and not isinstance(hs, (str, bytes)):
+        idx = layer if -len(hs) <= layer < len(hs) else len(hs) - 1
+        return _musicfm_to_tensor(hs[idx], layer)
+    lhs = getattr(out, "last_hidden_state", None)
+    if lhs is not None:
+        return _musicfm_to_tensor(lhs, layer)
+
+    # 2) dict / ModelOutput passe par le dict-like
+    if isinstance(out, dict):
+        for k in ("embeddings", "features", "latent", "mse", "x",
+                "hidden_states", "last_hidden_state"):
+            v = out.get(k)
+            if v is not None:
+                return _musicfm_to_tensor(v, layer)
+        vals = list(out.values())
+        if not vals:
+            raise TypeError("MusicFM : dict vide.")
+        tensor_vals = [v for v in vals if torch.is_tensor(v) and v.dim() >= 2]
+        if tensor_vals:
+            return _musicfm_to_tensor(tensor_vals[-1], layer)
+        idx = layer if 0 <= layer < len(vals) else len(vals) - 1
+        return _musicfm_to_tensor(vals[idx], layer)
+
+    # 3) tuples / lists (ex. liste des hidden states couche par couche)
+    if isinstance(out, (tuple, list)):
+        if not out:
+            raise TypeError("MusicFM : sequence vide.")
+        idx = layer if 0 <= layer < len(out) else len(out) - 1
+        return _musicfm_to_tensor(out[idx], layer)
+
+    raise TypeError(
+        f"MusicFM : sortie non reconnue ({type(out)}).")
 
 
 _EMBEDDERS = {
