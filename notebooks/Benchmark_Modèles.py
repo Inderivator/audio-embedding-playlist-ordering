@@ -155,3 +155,12 @@ from IPython.display import display
 from benchmark_metrics import build_explorer
 
 display(build_explorer(results))
+# %% Cellule Test
+import sys
+sys.path.insert(0, r"third_party\musicfm")
+try:
+    import model.musicfm_25hz as m
+    print("OK :", m.MusicFM25Hz)
+except Exception as e:
+    print("FAIL :", repr(e))
+# %%
