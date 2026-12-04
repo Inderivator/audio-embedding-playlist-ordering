@@ -189,6 +189,8 @@ if SUSPECT in test6:
 #   - larger_clap_music  : ~320M attendus
 # Si les deux affichent ~150M, le chargement de "larger" est en cause.
 import time
+import unicodedata
+import difflib
 import numpy as np
 import soundfile as sf
 import torch
@@ -202,22 +204,83 @@ hf_logging.set_verbosity_warning()      # on veut voir les init "newly initializ
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
 
 
+def _norm_stem(s):
+    """Normalise un nom pour un matching tolerant aux variantes Unicode.
+
+    Les titres japonais contiennent souvent des caracteres visuellement
+    identiques mais distincts en Unicode (tilde pleine-largeur U+FF5E vs
+    wave-dash U+301C vs ASCII '~', tirets, apostrophes typographiques).
+    Un simple copier/coller d'un affichage peut donc produire un stem qui
+    differe du nom sur disque, alors que le fichier existe bel et bien.
+    """
+    s = unicodedata.normalize("NFC", str(s))
+    for a, b in (
+        ("\uff5e", "~"), ("\u301c", "~"), ("\u223c", "~"),
+        ("\u2018", "'"), ("\u2019", "'"), ("\u201c", '"'), ("\u201d", '"'),
+        ("\u2010", "-"), ("\u2011", "-"), ("\u2012", "-"),
+        ("\u2013", "-"), ("\u2014", "-"), ("\u2212", "-"),
+    ):
+        s = s.replace(a, b)
+    s = " ".join(s.split())             # compacte les espaces multiples
+    return s.casefold()
+
+
 def _read_probe(wav_dir, stems):
-    paths = [Path(wav_dir) / f"{s}.wav" for s in stems]
-    missing = [str(p) for p in paths if not p.exists()]
-    if missing:
+    """Charge les audios du probe en tolerant les ecarts de nommage.
+
+    Retourne `(audios, noms_reels)` : `noms_reels` sont les stems EFFECTIFS
+    lus sur disque (utilises pour l'affichage), et non les chaines recopiees.
+    """
+    wav_dir = Path(wav_dir)
+    if not wav_dir.is_dir():
         raise FileNotFoundError(
-            "Morceaux du probe introuvables :\n  " + "\n  ".join(missing)
+            f"Dossier WAV introuvable : {wav_dir}\n"
+            f"  resolu : {wav_dir.resolve()}"
         )
-    audios = []
-    for p in paths:
-        y, sr = sf.read(p, dtype="float32", always_2d=False)
+
+    files = sorted(wav_dir.glob("*.wav"))
+    if not files:
+        raise FileNotFoundError(
+            f"Aucun fichier .wav dans {wav_dir.resolve()}"
+        )
+
+    by_norm = {_norm_stem(p.stem): p for p in files}
+
+    audios, matched, missing = [], [], []
+    for s in stems:
+        direct = wav_dir / f"{s}.wav"
+        if direct.exists():
+            hit, matched_stem = direct, s
+        else:
+            hit = by_norm.get(_norm_stem(s))
+            if hit is None:
+                close = difflib.get_close_matches(
+                    _norm_stem(s), list(by_norm), n=1, cutoff=0.60)
+                if close:
+                    hit = by_norm[close[0]]
+            if hit is None:
+                missing.append(s)
+                continue
+            matched_stem = hit.stem
+            print(f"  [match] {s!r}\n       -> {matched_stem!r}")
+
+        y, sr = sf.read(hit, dtype="float32", always_2d=False)
         if y.ndim > 1:
             y = y.mean(1)
         if sr != 48000:
-            raise ValueError(f"{p.name}: sr={sr}, attendu 48000")
+            raise ValueError(f"{hit.name}: sr={sr}, attendu 48000")
         audios.append(y)
-    return audios
+        matched.append(matched_stem)
+
+    if missing:
+        avail = "\n  ".join(p.stem for p in files)
+        raise FileNotFoundError(
+            "Morceaux du probe introuvables :\n  "
+            + "\n  ".join(missing)
+            + f"\n\nDossier : {wav_dir.resolve()}"
+            + f"\n{len(files)} fichiers presents :\n  {avail}"
+        )
+    return audios, matched
 
 
 def _short(name):
@@ -267,8 +330,7 @@ def _vanilla(model_id, audios, names):
 
 
 print("=== TEST 7 : pipeline vanilla HF (probe 9 morceaux) ===")
-audios = _read_probe(wav_dir, PROBE_STEMS)
-names = [Path(s).stem for s in PROBE_STEMS]
+audios, names = _read_probe(wav_dir, PROBE_STEMS)
 print(f"{len(audios)} morceaux charges sur {DEV}\n")
 
 test7 = {}
