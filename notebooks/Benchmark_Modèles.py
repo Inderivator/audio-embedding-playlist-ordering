@@ -171,6 +171,11 @@ display(build_explorer(results))
 # disque. AUCUN forward, AUCUNE conversion, AUCUN telechargement de poids,
 # sauf pour les etapes 1 et 2 ci-dessous (ablation et probe), explicites.
 #
+# PREREQUIS : les cellules 4 ET 5 doivent avoir ete executees dans le kernel
+# courant. Sinon `results` n'existe pas et les imports ci-dessous sont la
+# seule chose qui empeche les `NameError`. On les rend explicites pour que
+# le fallback "cache disque" fonctionne aussi dans un kernel neuf.
+#
 # Etapes sur `larger_clap_music` :
 #   - Niveau 1 (instantané)          : sims, hubness, rang effectif, gap genre
 #   - Niveau 2 (~5 s)                : diff de config entre les deux CLAP
@@ -181,6 +186,11 @@ display(build_explorer(results))
 # commentaire/actives en bas, a lancer dans l'ordre.
 
 import clap_diagnostics as diag
+
+# Imports requis par le fallback ci-dessous (kernel ou cellule 4/5 sautee).
+from data_prep import ensure_wavs
+from model_zoo import get_embeddings, cache_dir
+from benchmark_metrics import compute_sim
 
 # --- Recuperation de `results` : memoire en priorite, SINON cache disque ---
 try:
@@ -212,6 +222,15 @@ except NameError:
         except Exception as _e:
             print(f"[skip] {_name} : {_e}")
     print(f"resultats charges depuis le cache : {list(_results)}")
+
+    if not _results:
+        print("\n[WARN] aucun embedding disponible — diagnostics impossibles.")
+        print("Causes possibles :")
+        print("  - les cellules 4 et/ou 5 n'ont pas ete executees dans ce")
+        print("    kernel (le fallback ci-dessus a tente le cache disque) ;")
+        print("  - le cache disque est absent ou invalide (version/meta).")
+        print("Action : relancer les cellules 4 puis 5, PUIS cette cellule.")
+        print("        (aucun recalcul de masse : force=False lit le cache).")
 
 # --- Niveau 1 : diagnostics instantanes ---
 # _diagnostics = diag.run_all_instant(_results, show_matrix=True)
