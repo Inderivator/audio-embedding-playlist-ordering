@@ -21,3 +21,11 @@ Points importants :
 - Ces genres apportent plusieurs niveaux de difficulté : certains genres sont plus similaires entre eux que d'autres, ce qui permet de tester les modèles sur plusieurs niveaux de difficulté de playlist.
 - Au sein de plusieurs sous-dossiers, il y a des musiques d'un même artiste : cela permet de voir si le modèle arrive à relier des musiques qui partagent la même "patte artistique".
 - Les musiques ne sont pas triées dans un sens précis et ne comportent pas de numérotation dans leur nom, contrairement à "Party House".
+
+Arhcitecture actuelle du projet :
+project/
+├── Traitement_Playlist.py     # INCHANGÉ (pipeline de référence)
+├── data_prep.py               # cellules 2→6 : découverte playlist + conversion WAV
+├── model_zoo.py               # définition + chargement paresseux des modèles + cache embeddings
+├── benchmark_metrics.py       # cellule 13-A (géométrie) + cellule 14 (heatmap + top-k)
+└── Benchmark_Modèles.py       # point d'entrée : sélectionne playlist + modèles, affiche, compare
