@@ -50,7 +50,6 @@ SUBDIRS = ()                        # () = tous les sous-dossiers
 # Modeles a comparer. `mert_95m` correspond a l'ancien "mert".
 MODELS_TO_TEST = [
     "clap",
-    "larger_clap_music",
     "mert_95m",
     "mert_330m",
     "muq_large",
