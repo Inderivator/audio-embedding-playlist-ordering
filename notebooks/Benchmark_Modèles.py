@@ -16,7 +16,7 @@
 #      ou de logique d'embedding recalcule CE modele ; changer de metrique NON.
 #   3. Rapport de geometrie par modele + tableau comparatif.
 #   4. Selection du modele a explorer visuellement.
-#   5. Diagnostics `larger_clap_music` (cellule 8, sans recalcul).
+#   5. Diagnostics (cellule 8, sans recalcul).
 #
 # Les modeles sont liberes (RAM/VRAM) apres chaque calcul d'embeddings pour
 # pouvoir enchainer MERT-330M / MuQ-large / MusicFM sur la meme machine.
@@ -42,6 +42,26 @@ for _p in (_HERE / "notebooks", _HERE, Path.cwd() / "notebooks", Path.cwd()):
     if (_p / "data_prep.py").exists() and str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+# Utilitaire partage : centrage par la moyenne + renorm L2 (cosine centree).
+# Applique EN POST-TRAITEMENT des embeddings : le cache disque reste brut,
+# aucune invalidation, aucune conversion. Utilise par les cellules 5, 6, 7, 8.
+# Centre puis renormalise -> idempotent vis-a-vis de `compute_sim` : que
+# celui-ci renormalise en interne ou fasse X @ X.T, le resultat est bien la
+# cosine sur les vecteurs centres.
+import numpy as _np
+
+def center_l2(embeddings):
+    """x -> (x - mean(x)) / ||x - mean(x)||, ligne par ligne.
+
+    Protection contre les vecteurs centres nuls (cas degenere) : le denominateur
+    est force a 1 pour ces lignes plutot que de produire des NaN.
+    """
+    x = _np.asarray(embeddings, dtype=_np.float64)
+    x = x - x.mean(axis=0, keepdims=True)
+    norms = _np.linalg.norm(x, axis=1, keepdims=True)
+    norms[norms == 0] = 1.0
+    return (x / norms).astype(_np.float32)
+
 
 # %% Cellule 2 - Configuration
 PLAYLIST_NAME = "Playlist_Test"
@@ -58,6 +78,13 @@ MODELS_TO_TEST = [
 
 FORCE_RECOMPUTE = False             # True = recalcule les embeddings
 FREE_MODEL_AFTER_EMBED = True       # libere la RAM/VRAM apres chaque modele
+
+# Centrage + renorm L2 : calcule EN PLUS du cosinus brut, jamais a la place.
+# Le cache disque reste brut => aucune invalidation, tous les embeddings sont
+# relus tels quels puis transformes post-load. Ce toggle choisit UNIQUEMENT la
+# version utilisee par l'exploration visuelle (cellule 7) et par les
+# diagnostics niveau 1 (cellule 8) ; la cellule 6 affiche TOUJOURS les deux.
+USE_CENTERED_SIM = True
 
 # Pour tester un pooling CLAP alternatif sans invalider les autres caches,
 # ajouter `"model_kwargs": {"clap_pool": "mean_hidden"}` au modele concerne
@@ -100,12 +127,15 @@ print(f"WAV dir  : {wav_dir}")
 print(f"Run tag  : {run_tag}")
 
 
-# %% Cellule 5 - Embeddings + similarite (avec cache)
+# %% Cellule 5 - Embeddings + similarite (brut + centre) avec cache
 # Un echec sur un modele (paquet manquant, OOM, etc.) n'arrete pas les autres.
+# On stocke les DEUX sims : `sim` (cosine brute, ref. historique) et
+# `sim_centered` (cosine sur embeddings centres + L2). Le cache disque n'est
+# jamais modifie : centrage applique post-load, donc pas d'invalidation.
 from model_zoo import get_embeddings, unload_model
 from benchmark_metrics import compute_sim
 
-results = {}   # model_name -> {embeddings, names, sim}
+results = {}   # model_name -> {embeddings, names, sim, sim_centered}
 failed = {}    # model_name -> message d'erreur
 
 for name in MODELS_TO_TEST:
@@ -116,6 +146,7 @@ for name in MODELS_TO_TEST:
             "embeddings": embeddings,
             "names": names,
             "sim": compute_sim(embeddings),
+            "sim_centered": compute_sim(center_l2(embeddings)),
         }
     except Exception as e:
         failed[name] = repr(e)
@@ -133,26 +164,53 @@ if not results:
     raise RuntimeError("Aucun modele n'a pu produire d'embeddings.")
 
 
-# %% Cellule 6 - Comparatif qualite de la geometrie
+# %% Cellule 6 - Comparatif qualite : brut vs centre + L2
+# Trois tableaux : (a) brut, (b) centre, (c) delta signe. Le delta est la
+# seule colonne qui compte pour decider si le centrage vaut le coup.
 from benchmark_metrics import geometry_report
 
 summary = {}
 for name in results:
     r = results[name]
-    summary[name] = geometry_report(name, r["names"], r["sim"])
+    summary[name] = {
+        "raw": geometry_report(
+            f"{name} (brut)", r["names"], r["sim"]),
+        "centered": geometry_report(
+            f"{name} (centre)", r["names"], r["sim_centered"]),
+    }
 
-print("\n=== Comparatif ===")
+print("\n=== Comparatif (brut) ===")
 print(f"{'modele':22s} {'n':>4s} {'dim':>4s} "
       f"{'kNN@1':>8s} {'kNN@5':>8s} {'AUC':>8s}")
 for name in results:
     r = results[name]
-    s = summary[name]
+    s = summary[name]["raw"]
     print(f"{name:22s} {r['embeddings'].shape[0]:4d} "
           f"{r['embeddings'].shape[1]:4d} "
           f"{s['knn@1']:8.3f} {s['knn@5']:8.3f} {s['auc']:8.3f}")
 
+print("\n=== Comparatif (centre + L2) ===")
+print(f"{'modele':22s} {'n':>4s} {'dim':>4s} "
+      f"{'kNN@1':>8s} {'kNN@5':>8s} {'AUC':>8s}")
+for name in results:
+    r = results[name]
+    s = summary[name]["centered"]
+    print(f"{name:22s} {r['embeddings'].shape[0]:4d} "
+          f"{r['embeddings'].shape[1]:4d} "
+          f"{s['knn@1']:8.3f} {s['knn@5']:8.3f} {s['auc']:8.3f}")
 
-# %% Cellule 7 - Exploration visuelle (heatmap + top-k) par modele
+print("\n=== Delta (centre - brut) ===")
+print(f"{'modele':22s} {'d_kNN@1':>9s} {'d_kNN@5':>9s} {'d_AUC':>9s}")
+for name in results:
+    a = summary[name]["raw"]
+    b = summary[name]["centered"]
+    print(f"{name:22s} "
+          f"{b['knn@1'] - a['knn@1']:>+9.3f} "
+          f"{b['knn@5'] - a['knn@5']:>+9.3f} "
+          f"{b['auc']   - a['auc']:>+9.3f}")
+
+
+# %% Cellule 7 - Exploration visuelle (brut ou centre selon USE_CENTERED_SIM)
 # Un SEUL arbre de widgets stable (modele + reference + k), affiche au niveau
 # racine. Chaque changement met a jour les figures en place, sans recreer de
 # widgets ni imbriquer d'Output : c'est ce qui garantit que le Dropdown
@@ -160,15 +218,21 @@ for name in results:
 from IPython.display import display
 from benchmark_metrics import build_explorer
 
-display(build_explorer(results))
+_sim_key = "sim_centered" if globals().get("USE_CENTERED_SIM", True) else "sim"
+print(f"exploration sur : {_sim_key}")
+_explore_results = {
+    n: {**r, "sim": r[_sim_key]} for n, r in results.items()
+}
+display(build_explorer(_explore_results))
 
 
-# %% Cellule 8 - Diagnostics `larger_clap_music` (AUCUN recalcul d'embeddings)
+# %% Cellule 8 - Diagnostics (AUCUN recalcul d'embeddings)
 #
-# Tous les diagnostics ci-dessous lisent UNIQUEMENT `results[...]["sim"]`,
-# qui est deja en memoire, ou recharge en un `np.load()` depuis le cache
-# disque. AUCUN forward, AUCUNE conversion, AUCUN telechargement de poids,
-# sauf pour les etapes 1 et 2 ci-dessous (ablation et probe), explicites.
+# Tous les diagnostics ci-dessous lisent UNIQUEMENT `results[...]["sim"]`
+# (ou `sim_centered` selon USE_CENTERED_SIM), qui est deja en memoire, ou
+# recharge en un `np.load()` depuis le cache disque. AUCUN forward, AUCUNE
+# conversion, AUCUN telechargement de poids, sauf pour les etapes 1 et 2
+# ci-dessous (ablation et probe), explicites.
 #
 # PREREQUIS : les cellules 4 ET 5 doivent avoir ete executees dans le kernel
 # courant. Sinon `results` n'existe pas et les imports ci-dessous sont la
@@ -191,21 +255,31 @@ from data_prep import ensure_wavs
 from model_zoo import get_embeddings, cache_dir
 from benchmark_metrics import compute_sim
 
+# --- Resolution de la config (robuste au kernel neuf) ---
+try:
+    _playlist = PLAYLIST_NAME
+    _subdirs = SUBDIRS
+except NameError:
+    _playlist = "Playlist_Test"
+    _subdirs = ()
+    print(f"config non trouvee, fallback : {_playlist}, {_subdirs}")
+
+try:
+    _use_centered = USE_CENTERED_SIM
+except NameError:
+    _use_centered = True
+
 # --- Recuperation de `results` : memoire en priorite, SINON cache disque ---
 try:
     _results = results
     print(f"resultats en memoire : {list(_results)}")
 except NameError:
     try:
-        _playlist = PLAYLIST_NAME
-        _subdirs = SUBDIRS
         _models = MODELS_TO_TEST
     except NameError:
-        _playlist = "Playlist_Test"
-        _subdirs = ()
         _models = ["clap", "larger_clap_music", "mert_95m",
                    "mert_330m", "muq_large", "musicfm"]
-        print(f"config non trouvee, fallback : {_playlist}, {_models}")
+        print(f"config non trouvee, fallback modeles : {_models}")
 
     _wav_dir, _playlist_tag = ensure_wavs(_playlist, _subdirs)
     _results = {}
@@ -217,6 +291,7 @@ except NameError:
                 "embeddings": _emb,
                 "names": _names,
                 "sim": compute_sim(_emb),
+                "sim_centered": compute_sim(center_l2(_emb)),
             }
         except Exception as _e:
             print(f"[skip] {_name} : {_e}")
@@ -231,13 +306,20 @@ except NameError:
         print("Action : relancer les cellules 4 puis 5, PUIS cette cellule.")
         print("        (aucun recalcul de masse : force=False lit le cache).")
 
+# --- Vue alignee sur USE_CENTERED_SIM pour les diagnostics niveau 1 ---
+_sim_key = "sim_centered" if _use_centered else "sim"
+print(f"diagnostics sur : {_sim_key}")
+_diag_results = {
+    n: {**r, "sim": r.get(_sim_key, r["sim"])} for n, r in _results.items()
+}
+
 # --- Niveau 1 : diagnostics instantanes ---
-# _diagnostics = diag.run_all_instant(_results, show_matrix=True)
+# _diagnostics = diag.run_all_instant(_diag_results, show_matrix=True)
 
 # --- Niveau 2 (optionnel) : diff de config CLAP, ~5 s, aucun poids charge ---
 # diag.clap_config_diff()
 
-_wav_dir, _ = ensure_wavs(PLAYLIST_NAME, SUBDIRS)
+_wav_dir, _ = ensure_wavs(_playlist, _subdirs)
 
 # === Étape 1 (~30 s) : ablation pooling sur `larger_clap_music` ===
 # Compare `pooler` vs `mean_hidden` sur ~12 morceaux, sans ecriture cache
