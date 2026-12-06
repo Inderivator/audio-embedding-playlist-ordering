@@ -17,6 +17,8 @@
 #   3. Rapport de geometrie par modele + tableau comparatif.
 #   4. Selection du modele a explorer visuellement.
 #   5. Diagnostics (cellule 8, sans recalcul).
+#   6. Sweep de layer sur mert_95m / mert_330m / musicfm (cellules 9-10),
+#      qui realise UN SEUL forward par morceau et cache les couches.
 #
 # Les modeles sont liberes (RAM/VRAM) apres chaque calcul d'embeddings pour
 # pouvoir enchainer MERT-330M / MuQ-large / MusicFM sur la meme machine.
@@ -42,25 +44,9 @@ for _p in (_HERE / "notebooks", _HERE, Path.cwd() / "notebooks", Path.cwd()):
     if (_p / "data_prep.py").exists() and str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-# Utilitaire partage : centrage par la moyenne + renorm L2 (cosine centree).
-# Applique EN POST-TRAITEMENT des embeddings : le cache disque reste brut,
-# aucune invalidation, aucune conversion. Utilise par les cellules 5, 6, 7, 8.
-# Centre puis renormalise -> idempotent vis-a-vis de `compute_sim` : que
-# celui-ci renormalise en interne ou fasse X @ X.T, le resultat est bien la
-# cosine sur les vecteurs centres.
-import numpy as _np
-
-def center_l2(embeddings):
-    """x -> (x - mean(x)) / ||x - mean(x)||, ligne par ligne.
-
-    Protection contre les vecteurs centres nuls (cas degenere) : le denominateur
-    est force a 1 pour ces lignes plutot que de produire des NaN.
-    """
-    x = _np.asarray(embeddings, dtype=_np.float64)
-    x = x - x.mean(axis=0, keepdims=True)
-    norms = _np.linalg.norm(x, axis=1, keepdims=True)
-    norms[norms == 0] = 1.0
-    return (x / norms).astype(_np.float32)
+# `center_l2` (centrage + renorm L2) est desormais fourni par
+# `benchmark_metrics.center_l2` : plus de def locale, une seule source de
+# verite pour la version utilisee par le sweep et par les cellules ci-dessous.
 
 
 # %% Cellule 2 - Configuration
@@ -82,8 +68,9 @@ FREE_MODEL_AFTER_EMBED = True       # libere la RAM/VRAM apres chaque modele
 # Centrage + renorm L2 : calcule EN PLUS du cosinus brut, jamais a la place.
 # Le cache disque reste brut => aucune invalidation, tous les embeddings sont
 # relus tels quels puis transformes post-load. Ce toggle choisit UNIQUEMENT la
-# version utilisee par l'exploration visuelle (cellule 7) et par les
-# diagnostics niveau 1 (cellule 8) ; la cellule 6 affiche TOUJOURS les deux.
+# version utilisee par l'exploration visuelle (cellule 7), par les
+# diagnostics niveau 1 (cellule 8) et par le sweep de layer (cellules 9-10) ;
+# la cellule 6 affiche TOUJOURS les deux.
 USE_CENTERED_SIM = True
 
 # Pour tester un pooling CLAP alternatif sans invalider les autres caches,
@@ -133,7 +120,7 @@ print(f"Run tag  : {run_tag}")
 # `sim_centered` (cosine sur embeddings centres + L2). Le cache disque n'est
 # jamais modifie : centrage applique post-load, donc pas d'invalidation.
 from model_zoo import get_embeddings, unload_model
-from benchmark_metrics import compute_sim
+from benchmark_metrics import compute_sim, center_l2
 
 results = {}   # model_name -> {embeddings, names, sim, sim_centered}
 failed = {}    # model_name -> message d'erreur
@@ -341,4 +328,65 @@ _probe = diag.probe_forward(
     models=("clap", "larger_clap_music"),
     wav_dir=_wav_dir, n_pairs=4)
 diag.probe_report(_probe)
+
+
+# %% Cellule 9 - Sweep de layer (mert_95m / mert_330m / musicfm)
+# Objectif : evaluer chaque couche cachee SANS repayer le forward pour chaque
+# layer. `get_embeddings_all_layers` fait UN SEUL forward par morceau et en
+# extrait toutes les couches (les transformers calculent tous les hidden
+# states dans la meme passe). Le cache multi-layer est INDEPENDANT du `layer`
+# de `embed_cfg` : changer le layer apres un sweep ne recalcule rien.
+#
+# Notes de cout (CPU) :
+#   - MERT (HF, `output_hidden_states=True`) : sweep quasi gratuit (meme
+#     cout qu'une seule couche, plus le pooling par couche ~negligeable).
+#   - MusicFM : la fast-path ne marche que si le clone installe propage
+#     correctement `output_hidden_states` a `get_latent` ; sinon fallback
+#     per-layer (1 forward / layer demande). On borne par defaut a
+#     [3, 6, 9, 12] pour eviter 12x le cout.
+#
+# Le parametre `layers` filtre les couches a garder (None = toutes). Utiliser
+# `force=True` pour etendre un cache partiel a de nouvelles couches.
+from model_zoo import get_embeddings_all_layers, unload_model
+from benchmark_metrics import sweep_layers_report, plot_sweep_layers
+
+# None = toutes les couches disponibles ; list = sous-ensemble.
+SWEEP_TARGETS = {
+    "mert_95m": None,
+    "mert_330m": None,
+    # `musicfm` : borné par defaut. Mettre `None` si vous savez que la
+    # fast-path marche sur votre clone (le script le signalera dans la
+    # sortie : "fallback per-layer" vs extraction single-pass).
+    "musicfm": [3, 6, 9, 12],
+}
+
+sweep_results = {}   # model -> {layer: metrics}
+for _name in SWEEP_TARGETS:
+    try:
+        _embs_by_layer, _sw_names, _sw_layers = get_embeddings_all_layers(
+            _name, wav_dir, run_tag,
+            force=False,
+            layers=SWEEP_TARGETS[_name])
+        sweep_results[_name] = sweep_layers_report(
+            _name, _embs_by_layer, _sw_names,
+            use_centered=USE_CENTERED_SIM)
+    except Exception as _e:
+        print(f"[ERREUR sweep] {_name} : {_e}")
+    finally:
+        # Ne pas saturer la RAM/VRAM : MusicFM-large + MERT-330M ensemble
+        # sur CPU peuvent etre lourds.
+        unload_model(_name)
+
+
+# %% Cellule 10 - Visualisation du sweep (metriques vs layer)
+# Une figure par modele : kNN@1, kNN@5, AUC. Utile pour reperer la couche
+# qui maximise l'une des metriques (le "meilleur layer" est aussi imprime
+# par `sweep_layers_report` ci-dessus).
+from benchmark_metrics import plot_sweep_layers
+
+if "sweep_results" not in globals() or not sweep_results:
+    print("[skip] lancer d'abord la cellule 9 (sweep_results vide).")
+else:
+    for _name, _res in sweep_results.items():
+        plot_sweep_layers(_res, _name)
 # %%

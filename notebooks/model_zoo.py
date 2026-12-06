@@ -9,6 +9,12 @@
 #     from model_zoo import get_embeddings
 #     embs, names = get_embeddings(model_name, wav_dir, playlist_tag, force=False)
 #
+# Contrat pour le sweep de layer (mert_*, musicfm) :
+#
+#     from model_zoo import get_embeddings_all_layers
+#     embs_by_layer, names, layers = get_embeddings_all_layers(
+#         model_name, wav_dir, playlist_tag, force=False, layers=None)
+#
 # Un module .py s'execute a l'import : inutile de lancer ses cellules a la
 # main, `from model_zoo import ...` suffit. Le registre `MODELS` est fige des
 # l'import ; si `get_embeddings` leve "Modele inconnu" alors que le nom est
@@ -41,6 +47,19 @@
 #   dedie (`_model_kwargs_slug`) ; les autres modeles restent inchanges.
 #   L'option ne modifie PAS les poids charges : seul le pooling change.
 #
+# Sweep de layer (mert_95m / mert_330m / musicfm) :
+#   Un appel a `get_embeddings_all_layers` fait UN SEUL forward par morceau
+#   et en extrait TOUTES les couches d'un coup (les transformers calculent
+#   tous les hidden states dans la meme passe). Les embeddings par couche
+#   sont mis en cache dans un fichier `.npz` commun, INDEPENDANT du `layer`
+#   present dans `embed_cfg` : changer `layer` apres un sweep ne force donc
+#   AUCUN recalcul. C'est ce qui rend le sweep de layer quasi gratuit sur
+#   MERT (`output_hidden_states=True` standard HF).
+#   MusicFM : la fast-path ne fonctionne que si le clone installe propage
+#   correctement `output_hidden_states` a `get_latent` ; sinon on retombe
+#   sur un fallback per-layer (1 forward par layer demande). Passer
+#   `layers=[3, 6, 9, 12]` pour borner le cout.
+#
 # IMPORTANT - version de `transformers` :
 #   `transformers >= 4.48` introduit un dispatch d'attention obligatoire
 #   (`AttentionInterface`) qui casse MuQ et MusicFM :
@@ -67,24 +86,26 @@
 #     pip install einops                                   # dependance Python
 #     # torchaudio doit correspondre a ta version de torch
 #
-# Cache disque des embeddings :
+# Cache disque des embeddings (mono-layer, comportement historique) :
 #     data/embeddings/<model>/<playlist_tag>/<embed_cfg>/[<model_kwargs>/]embeddings.npy
 #     data/embeddings/<model>/<playlist_tag>/<embed_cfg>/[<model_kwargs>/]names.npy
 #     data/embeddings/<model>/<playlist_tag>/<embed_cfg>/[<model_kwargs>/]meta.json
 #
+# Cache disque multi-layer (sweep de couches) :
+#     data/embeddings/<model>/<playlist_tag>/<embed_cfg SANS layer>/[<model_kwargs>/]embeddings_all_layers.npz
+#     data/embeddings/<model>/<playlist_tag>/<embed_cfg SANS layer>/[<model_kwargs>/]meta_all_layers.json
+#
 # `embed_cfg` encode UNIQUEMENT ce qui change les embeddings (sr, chunk_sec,
 # pooling, layer). Changer k/w/seuil de metrique ne touche donc pas ce cache.
-# `model_kwargs` (optionnel) encode des options d'INFERENCE qui changent aussi
-# l'embedding (ex. `clap_pool`), mais hors `embed_cfg` pour ne pas invalider
-# les caches existants quand on ne touche pas a l'option. `EMBED_VERSION` sert
-# a invalider le cache quand la LOGIQUE d'embedding change sans que `embed_cfg`
-# ni `model_kwargs` ne changent (ex. correction du decoupage).
+# `EMBED_VERSION` sert a invalider le cache quand la LOGIQUE d'embedding
+# change sans que `embed_cfg` ni `model_kwargs` ne changent.
 
 # %% Cellule 1 - Imports
 from __future__ import annotations
 
 import gc
 import importlib
+import inspect
 import json
 import sys
 import time
@@ -106,12 +127,7 @@ EMBED_VERSION = 2  # incrementer pour invalider le cache apres changement de log
 # `model_kwargs` (optionnel, defaut {}) : options d'INFERENCE qui ne changent
 # pas `embed_cfg` mais changent l'embedding produit (ex. le pooling CLAP). Une
 # valeur non vide ajoute un sous-dossier de cache dedie (`_model_kwargs_slug`)
-# sans invalider les autres modeles. Example pour diagnostiquer
-# `larger_clap_music` :
-#     "larger_clap_music": {
-#         ...,
-#         "model_kwargs": {"clap_pool": "mean_hidden"},
-#     }
+# sans invalider les autres modeles.
 #
 # Notes :
 # - `sr` : taux d'echantillonnage attendu par le modele (librosa resample a la volee
@@ -119,6 +135,9 @@ EMBED_VERSION = 2  # incrementer pour invalider le cache apres changement de log
 # - `chunk_sec` : fenetre de decoupage en secondes. 30s est FIXE pour MuQ et
 #   MusicFM (entrainnement a 30s) ; 10s est la fenetre native de CLAP/MERT.
 # - `layer` : couche cachee a utiliser (-1 = derniere, MuQ/MusicFM = ~10).
+#   Ce champ est IGNORE par `get_embeddings_all_layers` (celle-ci calcule
+#   toutes les layers disponibles) : le cache multi-layer ne depend pas de
+#   `layer`, donc un sweep n'est jamais invalide par un changement de `layer`.
 MODELS = {
     "clap": {
         "model_id": "laion/clap-htsat-unfused",
@@ -691,9 +710,27 @@ def _embed_clap(handle, path, cfg):
     return np.mean(embs, axis=0)
 
 
-def _embed_hidden_states(handle, path, cfg, pad, min_tail=None):
-    import inspect as _inspect
+def _model_input_arg(model):
+    """Detecte le nom du parametre "audio" de `model.forward`.
 
+    `Wav2Vec2FeatureExtractor` renvoie `input_values`, mais certains modeles
+    custom attendent `x` (ex. MuQ). On renvoie None si indeterminable.
+    """
+    try:
+        sig = inspect.signature(model.forward)
+        skip = {"self", "output_hidden_states", "return_dict",
+                "padding_mask", "attention_mask", "mask_time_indices"}
+        for pname, p in sig.parameters.items():
+            if pname in skip:
+                continue
+            if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY):
+                return pname
+    except (ValueError, TypeError):
+        pass
+    return None
+
+
+def _embed_hidden_states(handle, path, cfg, pad, min_tail=None):
     sr = int(cfg["sr"])
     chunk_len = int(cfg["chunk_sec"] * sr)
     layer = int(cfg.get("layer", -1))
@@ -705,19 +742,7 @@ def _embed_hidden_states(handle, path, cfg, pad, min_tail=None):
     # Le processor peut produire `input_values` alors que `model.forward`
     # attend un autre nom (ex. MuQ attend `x`). On detecte le bon nom une
     # seule fois et on renomme a la volee si besoin.
-    input_arg = None
-    try:
-        sig = _inspect.signature(model.forward)
-        skip = {"self", "output_hidden_states", "return_dict",
-                "padding_mask", "attention_mask", "mask_time_indices"}
-        for pname, p in sig.parameters.items():
-            if pname in skip:
-                continue
-            if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY):
-                input_arg = pname
-                break
-    except (ValueError, TypeError):
-        pass
+    input_arg = _model_input_arg(model)
 
     embs = []
     for c in _iter_chunks(y, chunk_len, pad=pad, min_tail=min_tail):
@@ -959,6 +984,251 @@ _EMBEDDERS = {
 }
 
 
+# %% Cellule 4-bis - Embedders multi-layers (sweep de couches)
+# But : extraire TOUTES les couches d'un seul forward par morceau, puis les
+# pooler independamment. Les transformers calculent de toute facon tous les
+# hidden states dans une passe ; `layer` n'est qu'une indexation apres coup.
+# Ce module ajoute donc un cache multi-layer INDEPENDANT de `layer`.
+#
+# Limitation : `clap`/`larger_clap_music` n'exposent pas de `hidden_states`
+# comparables a du texte ; leur `clap_pool="mean_hidden"` deja existant est
+# la voie recommandee pour ce modele-la. MuQ expose `hidden_states` comme
+# MERT -- ajouter son embedder ici serait trivial si besoin, mais n'est pas
+# fait par defaut (le sweep est surtout demande pour mert_* et musicfm).
+
+def _extract_all_layers(out):
+    """Retourne {layer_idx: tenseur} depuis une sortie de modele.
+
+    Strategie (ordre de priorite) :
+      1. `out.hidden_states[index]` -> {0..N}
+      2. `out.last_hidden_state`    -> {0}
+      3. dict-like (`hidden_states` / `last_hidden_state`)
+      4. tuple/list de tenseurs      -> traite comme sequence de layers
+    Renvoie {} si rien d'exploitable (le caller decide quoi faire).
+    """
+    if torch.is_tensor(out):
+        return {0: out}
+
+    # 1) ModelOutput.hidden_states
+    hs = getattr(out, "hidden_states", None)
+    if hs is not None and not isinstance(hs, (str, bytes)):
+        try:
+            n = len(hs)
+        except TypeError:
+            n = 0
+        if n > 0:
+            return {i: hs[i] for i in range(n)}
+
+    # 2) ModelOutput.last_hidden_state
+    lhs = getattr(out, "last_hidden_state", None)
+    if torch.is_tensor(lhs):
+        return {0: lhs}
+
+    # 3) dict-like (`ModelOutput` est aussi un dict-like)
+    if isinstance(out, dict):
+        for key in ("hidden_states", "last_hidden_state"):
+            v = out.get(key)
+            if v is not None:
+                layers = _extract_all_layers(v)
+                if layers:
+                    return layers
+        tensor_vals = [v for v in out.values()
+                       if torch.is_tensor(v) and v.dim() >= 2]
+        if tensor_vals:
+            return {0: tensor_vals[-1]}
+
+    # 4) tuple / list : soit les hidden_states en sequence (tous tenseurs),
+    #    soit un tuple de sorties HF (recurse sur le dernier element).
+    if isinstance(out, (tuple, list)) and out:
+        if all(torch.is_tensor(t) and t.dim() >= 2 for t in out):
+            return {i: out[i] for i in range(len(out))}
+        return _extract_all_layers(out[-1])
+
+    return {}
+
+
+def _pool_hidden_per_layer(tensor):
+    """Pool temporel (B, T, D) -> (B, D), ou (B, D) -> (B, D). None si inattendu."""
+    if not torch.is_tensor(tensor):
+        return None
+    if tensor.dim() == 3:
+        return tensor.mean(dim=1)
+    if tensor.dim() == 2:
+        return tensor
+    return None
+
+
+def _embed_hidden_states_all_layers(handle, path, cfg, pad,
+                                   min_tail=None, layers=None):
+    """Variante multi-layers de `_embed_hidden_states`.
+
+    Un SEUL forward par chunk ; on poole ensuite chaque hidden state. Le cout
+    est celui d'UN forward (contre N pour N appels a `_embed_hidden_states`).
+    `layers` : None = toutes les couches disponibles, sinon sous-ensemble de
+    labels (indices 0..N dans `hidden_states`).
+    """
+    sr = int(cfg["sr"])
+    chunk_len = int(cfg["chunk_sec"] * sr)
+    y, _ = librosa.load(str(path), sr=sr, mono=True)
+
+    processor, model = handle["processor"], handle["model"]
+    device = _device()
+    input_arg = _model_input_arg(model)
+
+    layers_set = None if layers is None else set(int(l) for l in layers)
+
+    per_chunk = []  # liste de dicts {layer_idx: (D,)}
+    for c in _iter_chunks(y, chunk_len, pad=pad, min_tail=min_tail):
+        inputs = processor(c, sampling_rate=sr, return_tensors="pt").to(device)
+        if (input_arg and input_arg != "input_values"
+                and "input_values" in inputs):
+            inputs = dict(inputs)
+            inputs[input_arg] = inputs.pop("input_values")
+        with torch.no_grad():
+            try:
+                out = model(**inputs, output_hidden_states=True)
+            except (TypeError, ValueError, AttributeError, KeyError):
+                out = model(**inputs)
+
+        all_layers = _extract_all_layers(out)
+        if not all_layers:
+            raise RuntimeError(
+                f"{type(model).__name__} n'expose aucun hidden state "
+                "exploitable ; sweep multi-layer impossible."
+            )
+
+        chunk_result = {}
+        for layer_idx, tensor in all_layers.items():
+            if layers_set is not None and layer_idx not in layers_set:
+                continue
+            pooled = _pool_hidden_per_layer(tensor)
+            if pooled is not None:
+                chunk_result[layer_idx] = pooled.cpu().numpy()[0]
+        if chunk_result:
+            per_chunk.append(chunk_result)
+
+    if not per_chunk:
+        return {}
+
+    common = set(per_chunk[0].keys())
+    for d in per_chunk[1:]:
+        common &= set(d.keys())
+    return {
+        l: np.stack([d[l] for d in per_chunk], axis=0).mean(axis=0)
+        for l in common
+    }
+
+
+def _embed_mert_all_layers(handle, path, cfg, layers=None):
+    """MERT : variante multi-layers, un seul forward par chunk.
+
+    Wrapper fin au-dessus de `_embed_hidden_states_all_layers` (meme
+    politique de padding que `_embed_mert`).
+    """
+    return _embed_hidden_states_all_layers(
+        handle, path, cfg, pad=True,
+        min_tail=int(cfg["sr"] * 1.0), layers=layers)
+
+
+def _musicfm_try_extract_all(model, x):
+    """Essaie d'extraire TOUS les hidden states en UN SEUL forward.
+
+    Renvoie {layer_idx: tenseur} si la fast-path fonctionne, sinon `None`
+    (le caller bascule sur le per-layer lent).
+    """
+    # 1) forward classique avec output_hidden_states=True
+    try:
+        out = model(x, output_hidden_states=True)
+        layers = _extract_all_layers(out)
+        if layers and len(layers) > 1:
+            return layers
+    except Exception:
+        pass
+
+    # 2) get_latent() sans layer : peut exposer hidden_states selon le clone
+    if hasattr(model, "get_latent"):
+        try:
+            out = model.get_latent(x)
+            layers = _extract_all_layers(out)
+            if layers and len(layers) > 1:
+                return layers
+        except Exception:
+            pass
+
+    return None
+
+
+def _musicfm_fallback_per_layer(handle, path, cfg, layers):
+    """Fallback lent : 1 forward per layer demande.
+
+    Utilise uniquement si `_musicfm_try_extract_all` echoue. Sans `layers`,
+    on retombe sur les 12 couches standard du transformer MusicFM (1-indexed,
+    coherent avec `cfg["layer"]`).
+    """
+    if layers is None:
+        layers = list(range(1, 13))
+        print(f"  [musicfm] fallback per-layer sans liste explicite ; "
+              f"essai sur {layers}")
+    else:
+        print(f"  [musicfm] fallback per-layer : {len(layers)} forwards/track")
+    results = {}
+    for l in layers:
+        cfg_l = dict(cfg)
+        cfg_l["layer"] = l
+        results[int(l)] = _embed_musicfm(handle, path, cfg_l)
+    return results
+
+
+def _embed_musicfm_all_layers(handle, path, cfg, layers=None):
+    """MusicFM : variante multi-layers, fast-path + fallback per-layer."""
+    sr = int(cfg["sr"])
+    chunk_len = int(cfg["chunk_sec"] * sr)
+    y, _ = librosa.load(str(path), sr=sr, mono=True)
+
+    model = handle["model"]
+    device = _device()
+
+    layers_set = None if layers is None else set(int(l) for l in layers)
+
+    per_chunk = []
+    for c in _iter_chunks(y, chunk_len, pad=True, min_tail=int(sr * 1.0)):
+        x = torch.from_numpy(c).float().unsqueeze(0).to(device)
+        with torch.no_grad():
+            all_layers = _musicfm_try_extract_all(model, x)
+
+        if all_layers is None:
+            # Fast-path indisponible : bascule per-layer
+            return _musicfm_fallback_per_layer(handle, path, cfg, layers)
+
+        chunk_result = {}
+        for layer_idx, tensor in all_layers.items():
+            if layers_set is not None and layer_idx not in layers_set:
+                continue
+            pooled = _pool_hidden_per_layer(tensor)
+            if pooled is not None:
+                chunk_result[layer_idx] = pooled.cpu().numpy()[0]
+        if chunk_result:
+            per_chunk.append(chunk_result)
+
+    if not per_chunk:
+        return {}
+
+    common = set(per_chunk[0].keys())
+    for d in per_chunk[1:]:
+        common &= set(d.keys())
+    return {
+        l: np.stack([d[l] for d in per_chunk], axis=0).mean(axis=0)
+        for l in common
+    }
+
+
+_ALL_LAYER_EMBEDDERS = {
+    "mert_95m": _embed_mert_all_layers,
+    "mert_330m": _embed_mert_all_layers,
+    "musicfm": _embed_musicfm_all_layers,
+}
+
+
 # %% Cellule 5 - Cache disque
 def _cfg_slug(cfg):
     return "_".join(f"{k}{cfg[k]}" for k in sorted(cfg))
@@ -975,6 +1245,19 @@ def _model_kwargs_slug(model_name):
 def cache_dir(model_name, playlist_tag):
     cfg = MODELS[model_name]["embed_cfg"]
     base = EMBED_ROOT / model_name / playlist_tag / _cfg_slug(cfg)
+    mk = _model_kwargs_slug(model_name)
+    return base / mk if mk else base
+
+
+def cache_dir_all_layers(model_name, playlist_tag):
+    """Cache multi-layer : INDEPENDANT du `layer` de `embed_cfg`.
+
+    On supprime `layer` de la cle de cache pour que changer le layer choisi
+    (mono-layer) n'invalide jamais le sweep multi-layer deja calcule.
+    """
+    cfg = MODELS[model_name]["embed_cfg"]
+    cfg_no_layer = {k: v for k, v in cfg.items() if k != "layer"}
+    base = EMBED_ROOT / model_name / playlist_tag / _cfg_slug(cfg_no_layer)
     mk = _model_kwargs_slug(model_name)
     return base / mk if mk else base
 
@@ -1049,3 +1332,154 @@ def get_embeddings(model_name, wav_dir, playlist_tag, force=False):
     print(f"[calc]  {model_name} | {playlist_tag} -> {embeddings.shape} "
           f"({time.time() - t0:.0f}s)")
     return embeddings, list(names)
+
+
+def get_embeddings_all_layers(model_name, wav_dir, playlist_tag,
+                              force=False, layers=None):
+    """Retourne ({layer: (n_tracks, dim)}, noms, [layers]) pour un modele.
+
+    Un SEUL forward par morceau : tous les hidden states sont extraits de la
+    meme passe, puis moyennes par couche. Cf. `get_embeddings` pour le
+    contrat mono-layer.
+
+    Parameters
+    ----------
+    model_name : str
+        Cle dans `MODELS`. Doit avoir un embedder dans `_ALL_LAYER_EMBEDDERS`
+        (`mert_95m`, `mert_330m`, `musicfm` actuellement).
+    wav_dir : str | Path
+    playlist_tag : str
+    force : bool
+        Recalcule et ecrase le cache multi-layer.
+    layers : list[int] | None
+        None = toutes les couches disponibles. List = sous-ensemble (largement
+        recommande pour `musicfm` si la fast-path echoue : le fallback
+        per-layer coute 1 forward par layer demande).
+
+    Returns
+    -------
+    embeddings_by_layer : dict {layer_idx: (n_tracks, dim) L2-normalisees}
+    names : list[str]
+    layers : list[int] ordonnee
+
+    Notes de cache
+    --------------
+    - Le cache multi-layer ne depend PAS du `layer` de `embed_cfg` : changer
+      le layer mono-layer ne declenche JAMAIS un recalcul du sweep.
+    - Reutiliser `force=False` apres un sweep renvoie immediatement toutes
+      les couches deja calculees. Pour etendre un cache partiel (ex. construit
+      avec `layers=[3,6,9,12]`) a davantage de couches, relancer avec
+      `force=True`.
+    """
+    if model_name not in MODELS:
+        raise KeyError(
+            f"Modele inconnu : {model_name!r}. Disponibles : {available_models()}"
+        )
+    if model_name not in _ALL_LAYER_EMBEDDERS:
+        raise NotImplementedError(
+            f"Pas d'embedder multi-layer pour {model_name!r}. "
+            f"Disponibles : {list(_ALL_LAYER_EMBEDDERS)}. "
+            "(Le sweep multi-layer n'a de sens que pour les modeles exposes "
+            "via `hidden_states`, ce qui n'est pas le cas de CLAP.)"
+        )
+
+    cache = cache_dir_all_layers(model_name, playlist_tag)
+    layers_file = cache / "embeddings_all_layers.npz"
+    meta_file = cache / "meta_all_layers.json"
+
+    expected_cfg = {k: v for k, v in MODELS[model_name]["embed_cfg"].items()
+                    if k != "layer"}
+    expected_kw = MODELS[model_name].get("model_kwargs") or {}
+
+    if not force and layers_file.exists() and meta_file.exists():
+        meta = json.loads(meta_file.read_text())
+        if (meta.get("model_id") == MODELS[model_name]["model_id"]
+                and meta.get("embed_cfg_no_layer") == expected_cfg
+                and (meta.get("model_kwargs") or {}) == expected_kw
+                and meta.get("version") == EMBED_VERSION):
+            data = np.load(layers_file, allow_pickle=True)
+            names = [str(n) for n in data["names"]]
+            cached_layers = sorted(int(x) for x in data["layers"])
+            embeddings_by_layer = {
+                l: data[f"layer_{l}"] for l in cached_layers
+            }
+            if layers is not None:
+                keep = set(int(l) for l in layers)
+                embeddings_by_layer = {
+                    l: v for l, v in embeddings_by_layer.items() if l in keep
+                }
+            print(
+                f"[cache-all] {model_name} | {playlist_tag} -> "
+                f"{len(embeddings_by_layer)} layers "
+                f"(sur {len(cached_layers)} en cache), "
+                f"{len(names)} tracks"
+            )
+            return embeddings_by_layer, names, sorted(embeddings_by_layer)
+
+    wav_files = sorted(Path(wav_dir).glob("*.wav"))
+    if not wav_files:
+        raise FileNotFoundError(f"Aucun WAV trouve dans {wav_dir}.")
+
+    handle = load_model(model_name)
+    embed_fn = _ALL_LAYER_EMBEDDERS[model_name]
+    cfg = MODELS[model_name]["embed_cfg"]
+
+    t0 = time.time()
+    per_layer_vectors = {}  # layer -> list of (D,)
+    names = []
+    for i, f in enumerate(wav_files, 1):
+        track_layers = embed_fn(handle, f, cfg, layers=layers)
+        if not track_layers:
+            raise RuntimeError(
+                f"{model_name} : aucune couche extraite sur {f.name}."
+            )
+        names.append(f.stem)
+        for layer_idx, v in track_layers.items():
+            per_layer_vectors.setdefault(int(layer_idx), []).append(v)
+        if i % 10 == 0 or i == len(wav_files):
+            print(f"  [{i}/{len(wav_files)}] {time.time() - t0:.1f}s")
+
+    if not per_layer_vectors:
+        raise RuntimeError(
+            f"{model_name} : aucune couche extraite. Le forward n'expose pas "
+            "de hidden_states exploitables (fallback per-layer necessaire ?)"
+        )
+
+    layers_out = sorted(per_layer_vectors.keys())
+    embeddings_by_layer = {}
+    for l in layers_out:
+        arr = np.vstack(per_layer_vectors[l])
+        arr /= np.linalg.norm(arr, axis=1, keepdims=True) + 1e-9
+        embeddings_by_layer[l] = arr
+
+    cache.mkdir(parents=True, exist_ok=True)
+    save_dict = {
+        "names": np.array(names),
+        "layers": np.array(layers_out, dtype=np.int64),
+    }
+    for l in layers_out:
+        save_dict[f"layer_{l}"] = embeddings_by_layer[l]
+    np.savez(layers_file, **save_dict)
+
+    meta_file.write_text(json.dumps({
+        "model_name": model_name,
+        "model_id": MODELS[model_name]["model_id"],
+        "embed_cfg_no_layer": expected_cfg,
+        "model_kwargs": expected_kw,
+        "version": EMBED_VERSION,
+        "n_layers": len(layers_out),
+        "layers": layers_out,
+        "dims_per_layer": {
+            str(l): int(embeddings_by_layer[l].shape[1]) for l in layers_out
+        },
+        "n_tracks": len(names),
+        "playlist_tag": playlist_tag,
+        "wav_dir": str(wav_dir),
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }, indent=2))
+    print(
+        f"[calc-all] {model_name} | {playlist_tag} -> "
+        f"{len(layers_out)} layers, {len(names)} tracks "
+        f"({time.time() - t0:.0f}s)"
+    )
+    return embeddings_by_layer, names, layers_out

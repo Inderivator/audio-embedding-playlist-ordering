@@ -6,6 +6,8 @@
 #   - Cellule A : qualite de la geometrie (kNN-genre, AUC-genre, matrice de
 #     confusion) - cf. cellule 13-A de `Traitement_Playlist.py`.
 #   - Cellule B : heatmap cosinus + radial plot top-k (cellule 14).
+#   - Cellule C : sweep de layer (metriques par couche a partir d'embeddings
+#     multi-layers produits par `model_zoo.get_embeddings_all_layers`).
 #
 # Utilise `parse_name` / `find_track` de `data_prep` (meme dossier).
 #
@@ -88,6 +90,21 @@ def geometry_report(model_name, names, sim):
 def compute_sim(embeddings):
     """Similarite cosinus = produit scalaire (embeddings deja normalisees)."""
     return embeddings @ embeddings.T
+
+
+def center_l2(embeddings):
+    """x -> (x - mean(x)) / ||x - mean(x)||, ligne par ligne.
+
+    Protection contre les vecteurs centres nuls (cas degenere) : le denominateur
+    est force a 1 pour ces lignes plutot que de produire des NaN.
+    Utilitaire partage : utilise par `sweep_layers_report` et par les cellules
+    du point d'entree (`Benchmark_Modeles.py`) pour comparer brut vs centre.
+    """
+    x = np.asarray(embeddings, dtype=np.float64)
+    x = x - x.mean(axis=0, keepdims=True)
+    norms = np.linalg.norm(x, axis=1, keepdims=True)
+    norms[norms == 0] = 1.0
+    return (x / norms).astype(np.float32)
 
 
 # %% Cellule 3 - Heatmap globale
@@ -320,3 +337,80 @@ def build_explorer(results, k0=15):
     _render_radial()
 
     return widgets.VBox([w_model, heat_out, w_song, w_k, radial_out])
+
+
+# %% Cellule 6 - Sweep de layer
+# Evalue chaque couche via les MEMES metriques que `geometry_report`
+# (kNN-genre / AUC-genre), a partir d'embeddings multi-layers produits par
+# `model_zoo.get_embeddings_all_layers`. Aucun forward n'est effectue ici :
+# tout est deja en memoire (ou lu du cache disque en un `np.load()`).
+def sweep_layers_report(model_name, embeddings_by_layer, names,
+                        use_centered=True, metric="knn@1", verbose=True):
+    """Evalue chaque layer et retourne {layer_idx: {"knn@1","knn@5","auc"}}.
+
+    - `embeddings_by_layer` : {layer_idx: (n_tracks, dim) array}. Les lignes
+      sont supposees deja L2-normalisees (sortie de `get_embeddings_all_layers`).
+    - `use_centered=True` : applique `center_l2` avant `compute_sim`
+      (centrage + renormalisation L2). Utile pour les modeles anisotropes.
+    - `metric` : metrique utilisee pour designer le "meilleur layer".
+    """
+    names = [str(n) for n in names]
+    labels = np.array([parse_name(nm)[0] for nm in names])
+
+    results = {}
+    for layer_idx in sorted(embeddings_by_layer.keys()):
+        emb = embeddings_by_layer[layer_idx]
+        if use_centered:
+            emb = center_l2(emb)
+        sim = compute_sim(emb)
+        results[layer_idx] = {
+            "knn@1": knn_same_genre(labels, sim, 1),
+            "knn@5": knn_same_genre(labels, sim, 5),
+            "auc": auc_same_genre(labels, sim),
+        }
+
+    if verbose:
+        tag = "centre + L2" if use_centered else "brut"
+        print(f"\n=== Sweep layer - {model_name} ({tag}) ===")
+        print(
+            f"{'layer':>6s} {'kNN@1':>8s} {'kNN@5':>8s} {'AUC':>8s}")
+        for l in sorted(results):
+            m = results[l]
+            print(f"{l:>6d} {m['knn@1']:>8.3f} {m['knn@5']:>8.3f} "
+                  f"{m['auc']:>8.3f}")
+
+        best = max(results, key=lambda l: results[l][metric])
+        m = results[best]
+        print(f"\nMeilleur layer ({metric}) : layer {best} "
+              f"(kNN@1={m['knn@1']:.3f}, kNN@5={m['knn@5']:.3f}, "
+              f"AUC={m['auc']:.3f})")
+        print("Note : 'layer 0' = sortie du feature extractor ; le dernier "
+              "index correspond a `layer=-1`.")
+
+    return results
+
+
+def plot_sweep_layers(results, model_name, display_=True):
+    """Trace kNN@1 / kNN@5 / AUC en fonction du layer (plotly)."""
+    import plotly.graph_objects as go
+
+    layers = sorted(results)
+    fig = go.Figure()
+    for m_name, color in [("knn@1", "#1f77b4"),
+                          ("knn@5", "#2ca02c"),
+                          ("auc", "#d62728")]:
+        fig.add_trace(go.Scatter(
+            x=layers, y=[results[l][m_name] for l in layers],
+            mode="lines+markers", name=m_name,
+            line=dict(color=color, width=2),
+            marker=dict(size=8)))
+
+    fig.update_layout(
+        title=f"Sweep layer - {model_name}",
+        xaxis_title="Layer",
+        yaxis_title="Metrique (plus haut = mieux)",
+        template="plotly_white",
+        width=850, height=450)
+    if display_:
+        display(fig)
+    return fig
