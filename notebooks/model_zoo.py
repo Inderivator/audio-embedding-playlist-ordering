@@ -561,15 +561,84 @@ def _iter_chunks(y, chunk_len, pad=False, min_tail=None):
 _CLAP_POOLS = ("pooler", "mean_hidden")
 
 
-def _clap_pool_mean_hidden(model, inputs):
-    """Alternative au `pooler_output` pour CLAP.
+def _clap_projection_in_features(model):
+    """Dim d'entrée attendue par `model.audio_projection` (None si inconnue)."""
+    proj = getattr(model, "audio_projection", None)
+    if proj is None:
+        return None
+    for chain in (("projection", "in_features"), ("in_features",)):
+        obj = proj
+        for attr in chain:
+            obj = getattr(obj, attr, None)
+            if obj is None:
+                break
+        if isinstance(obj, int):
+            return obj
+    cfg = getattr(model, "config", None)
+    if cfg is not None:
+        hidden = getattr(getattr(cfg, "audio_config", cfg), "hidden_size", None)
+        if isinstance(hidden, int):
+            return hidden
+    return None
 
-    Moyenne temporelle des hidden states du dernier layer, puis projection
-    `audio_projection` (meme tete que le `pooler_output` historique, mais
-    sans le pooling interne du checkpoint). Sert a diagnostiquer
-    `larger_clap_music` : si ses sims cosinus s'effondrent (>= 0.99) avec
-    `pooler_output` mais pas avec `mean_hidden`, le pooler est le maillon
-    faible. Sinon, le checkpoint lui-meme est en cause.
+def _clap_mean_4d(t, channel_dim):
+    """Réduit (B, C, H, W) ou (B, H, W, C) à (B, C) par mean spatial."""
+    if t.dim() != 4:
+        raise ValueError(
+            f"_clap_mean_4d attend un tenseur 4D, reçu {t.dim()}D "
+            f"(shape={tuple(t.shape)})."
+        )
+    _, d1, _, d3 = t.shape
+    if channel_dim is not None:
+        if d1 == channel_dim and d3 != channel_dim:
+            return t.mean(dim=(2, 3))                 # (B, C, H, W)
+        if d3 == channel_dim and d1 != channel_dim:
+            return t.mean(dim=(1, 2))                 # (B, H, W, C)
+    cand_first = t.mean(dim=(2, 3))                   # convention PyTorch
+    cand_last = t.mean(dim=(1, 2))                    # convention Swin/CL
+    if channel_dim is not None:
+        if cand_first.shape[-1] == channel_dim:
+            return cand_first
+        if cand_last.shape[-1] == channel_dim:
+            return cand_last
+    return cand_first
+
+
+def _clap_hidden_to_2d(audio_out, channel_dim=None):
+    """Réduit la sortie de `ClapAudioModel` à (B, D) par mean-pool.
+
+    Priorité à `hidden_states[-1]` 4D (interne, AVANT le pooling HTSAT) :
+    c'est ce qui différencie `mean_hidden` du `pooler`. Fallback sur
+    `last_hidden_state` (déjà poolé par HTSAT → 2D pour l'unfused).
+    """
+    hs = getattr(audio_out, "hidden_states", None)
+    lhs = getattr(audio_out, "last_hidden_state", None)
+
+    for cand in (hs[-1] if hs else None, lhs):
+        if not torch.is_tensor(cand):
+            continue
+        if cand.dim() == 2:
+            return cand
+        if cand.dim() == 3:
+            return cand.mean(dim=1)
+        if cand.dim() == 4:
+            return _clap_mean_4d(cand, channel_dim)
+
+    raise RuntimeError(
+        "clap_pool='mean_hidden' : impossible de réduire la sortie de "
+        "`ClapAudioModel`. "
+        f"last_hidden_state={getattr(lhs, 'shape', None)}, "
+        f"hidden_states[-1]={hs[-1].shape if hs else None}"
+    )
+
+
+def _clap_pool_mean_hidden(model, inputs):
+    """Alternative au `pooler_output` pour CLAP (moyenne des hidden states).
+
+    Pour HTSAT, `hidden_states[-1]` est 4D : on moyenne sur les dims
+    spatiales en gardant le canal, puis on projette via `audio_projection`.
+    Si le canal obtenu ne matche pas l'entrée attendue, on lève une erreur
+    explicite (au lieu d'un crash de `Linear`).
     """
     audio_model = getattr(model, "audio_model", None)
     if audio_model is None:
@@ -578,24 +647,20 @@ def _clap_pool_mean_hidden(model, inputs):
             f"sur {type(model).__name__}."
         )
     audio_out = audio_model(**inputs, output_hidden_states=True)
-    hs = getattr(audio_out, "hidden_states", None)
-    if not hs:
-        raise RuntimeError(
-            "clap_pool='mean_hidden' : `audio_model` n'a pas renvoye de "
-            "`hidden_states` (verifier transformers >= 4.44)."
-        )
-    last = hs[-1]
-    if last.dim() != 3:
-        raise RuntimeError(
-            "clap_pool='mean_hidden' : hidden_states[-1] de dim "
-            f"{last.dim()} (attendu 3D (B, T, D))."
-        )
-    pooled = last.mean(dim=1)                  # (B, D_hidden)
+    channel_dim = _clap_projection_in_features(model)
+    pooled = _clap_hidden_to_2d(audio_out, channel_dim)
+
     proj = getattr(model, "audio_projection", None)
     if proj is not None:
-        pooled = proj(pooled)                  # (B, D_proj)
+        if channel_dim is not None and pooled.shape[-1] != channel_dim:
+            raise RuntimeError(
+                "clap_pool='mean_hidden' : pooled de dim "
+                f"{pooled.shape[-1]} incompatible avec `audio_projection` "
+                f"(in_features={channel_dim}). Le hidden state choisi "
+                "n'alimente pas la même tête que le pooler."
+            )
+        pooled = proj(pooled)
     return pooled
-
 
 def _embed_clap(handle, path, cfg):
     sr = int(cfg["sr"])
@@ -615,7 +680,7 @@ def _embed_clap(handle, path, cfg):
 
     embs = []
     for c in _iter_chunks(y, chunk_len, pad=False):
-        inputs = processor(audio=c, sampling_rate=sr,
+        inputs = processor(audios=c, sampling_rate=sr,
                            return_tensors="pt").to(device)
         with torch.no_grad():
             if pool_mode == "mean_hidden":
