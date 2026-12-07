@@ -258,8 +258,12 @@ def build_explorer(results, k0=15):
         [ Top k ]                          <- IntSlider
         [ radial des voisins ]             <- FigureWidget (maj en place)
 
-    - Changer de modele met a jour les options du Dropdown "Reference" et
-      redessine heatmap + radial.
+    - Changer de modele redessine heatmap + radial et met a jour les options
+      du Dropdown "Reference". La selection courante est CONSERVEE si la piste
+      existe encore dans le nouveau modele (cas normal : tous les modeles
+      portent sur la meme playlist, donc les noms sont identiques) ; on ne
+      retombe sur la premiere piste que si elle est absente, afin de ne pas
+      perdre le morceau qu'on etait en train d'inspecter.
     - Changer de morceau / de k redessine uniquement le radial.
 
     Les deux figures sont des `go.FigureWidget` creees UNE SEULE FOIS puis
@@ -384,11 +388,21 @@ def build_explorer(results, k0=15):
         state["updating"] = True
         try:
             r = results[w_model.value]
+            # Piste courante conservee si elle existe dans le nouveau modele
+            # (cas normal : la playlist est identique pour tous les modeles).
+            _prev = w_song.value
             state["names"] = [str(n) for n in r["names"]]
             state["sim"] = r["sim"]
             w_k.max = max(3, min(40, len(state["names"]) - 1))
+            # Affecter `options` peut reinitialiser `value` (si l'ancienne
+            # piste n'existe plus) : on force explicitement la selection
+            # voulue APRES, en gardant `updating=True` pour que `_on_track`
+            # ne re-render pas le radial entre-temps.
             w_song.options = state["names"]
-            w_song.value = state["names"][0]
+            if _prev in state["names"]:
+                w_song.value = _prev
+            else:
+                w_song.value = state["names"][0]
         finally:
             state["updating"] = False
         _render_heatmap()
