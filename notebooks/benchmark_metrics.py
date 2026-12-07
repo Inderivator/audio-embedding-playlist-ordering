@@ -263,11 +263,16 @@ def build_explorer(results, k0=15):
     - Changer de morceau / de k redessine uniquement le radial.
 
     Les deux figures sont des `go.FigureWidget` creees UNE SEULE FOIS puis
-    mises a jour EN PLACE via leurs attributs `.data` / `.layout` : aucune
-    nouvelle sortie n'est emise a chaque interaction, donc rien ne s'empile et
-    les menus ne bougent pas (pas de "drift"). Si l'extension widget plotly est
-    indisponible (IDE restreint), on retombe sur un `Output` reutilise vide a
-    chaque rendu via `clear_output(wait=True)`.
+    mises a jour EN PLACE. Cote traces, on n'assigne PAS `.data = fig.data`
+    (plotly valide les `uid` et refuse des traces qu'il ne connait pas) : on
+    vide `.data` puis on `add_trace(...)` chaque trace, le tout dans un
+    `batch_update()` (rendu atomique, rien ne s'empile). Cote layout, on
+    remplace `.layout` pour effacer les options du rendu precedent (ex.
+    `autorange="reversed"` de la heatmap). Aucune nouvelle sortie n'est
+    emise a chaque interaction : les menus ne bougent pas (pas de "drift").
+
+    Si l'extension widget plotly est indisponible (IDE restreint), on retombe
+    sur un `Output` reutilise, vide a chaque rendu via `clear_output(wait=True)`.
 
     Renvoie le `VBox` a passer a `display(...)`.
     """
@@ -315,10 +320,17 @@ def build_explorer(results, k0=15):
     class _LiveFigure:
         """Figure mise a jour EN PLACE (aucun empilement de sorties).
 
-        Voie nominale : `go.FigureWidget` dont on reecrit `.data` et `.layout`
-        a chaque rendu (meme objet, donc pas de nouvelle sortie). Repli si
-        `FigureWidget` ne peut pas etre construit : un `Output` reutilise,
-        vide a chaque rendu.
+        Voie nominale : `go.FigureWidget`. On ne fait PAS `.data = fig.data`
+        (plotly refuse les traces dont les `uid` ne sont pas deja connus du
+        widget -> `ValueError` des que le nombre de traces change). On passe
+        par la sequence officielle, atomique grace a `batch_update()` :
+
+            data = ()                      # vidage accepte (cas trivial)
+            add_trace(trace) * N           # ajout des nouvelles traces
+            layout = fig.layout            # remplacement du layout
+
+        Repli si `FigureWidget` ne peut pas etre construit : un `Output`
+        reutilise, vide a chaque rendu via `clear_output(wait=True)`.
         """
 
         def __init__(self, fig):
@@ -333,9 +345,15 @@ def build_explorer(results, k0=15):
 
         def update(self, fig):
             if self._widget is not None:
-                # Reecriture en place : meme widget, aucune nouvelle sortie.
-                self._widget.data = fig.data
-                self._widget.layout = fig.layout
+                # Vidage + re-ajout dans un seul batch : rendu atomique,
+                # aucun empilement, les menus restent en place.
+                with self._widget.batch_update():
+                    self._widget.data = ()
+                    for trace in fig.data:
+                        self._widget.add_trace(trace)
+                    # Remplacement du layout (pas un update) pour effacer
+                    # les proprietes du rendu precedent (ex. axes reverses).
+                    self._widget.layout = fig.layout
             else:
                 with self._out:
                     self._out.clear_output(wait=True)
