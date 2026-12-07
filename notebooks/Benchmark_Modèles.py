@@ -119,21 +119,54 @@ print(f"Run tag  : {run_tag}")
 # On stocke les DEUX sims : `sim` (cosine brute, ref. historique) et
 # `sim_centered` (cosine sur embeddings centres + L2). Le cache disque n'est
 # jamais modifie : centrage applique post-load, donc pas d'invalidation.
-from model_zoo import get_embeddings, unload_model
+#
+# `MODEL_LAYERS` impose une couche PRECISE pour certains modeles, au lieu du
+# `layer` par defaut de `embed_cfg` (qui correspond a la DERNIERE couche
+# cachee : 12 pour mert_95m, 24 pour mert_330m). La couche est extraite du
+# cache multi-layer deja rempli par la cellule 9 (`get_embeddings_all_layers`,
+# INDEPENDANT du `layer` de `embed_cfg`) : AUCUN recalcul d'embeddings, aucun
+# forward. Valeur None = garder le layer par defaut (cache mono-couche).
+from model_zoo import get_embeddings, get_embeddings_all_layers, unload_model
 from benchmark_metrics import compute_sim, center_l2
 
-results = {}   # model_name -> {embeddings, names, sim, sim_centered}
+# Couches retenues d'apres le sweep de la cellule 9 (metriques centrees) :
+#   mert_95m  : layer 7  -> 0.867 / 0.720 / 0.901 (best kNN@1, kNN@5 et AUC
+#               quasi au niveau du layer 6) ; le defaut (12) donnait
+#               0.700 / 0.563 / 0.800.
+#   mert_330m : layer 10 -> 0.817 / 0.773 / 0.888 (best kNN@5, kNN@1 a
+#               egalite avec 8/9, AUC a ~0.001 de 9) ; le defaut (24) donnait
+#               0.767 / 0.607 / 0.849.
+MODEL_LAYERS = {
+    "mert_95m": 7,
+    "mert_330m": 10,
+}
+
+results = {}   # model_name -> {embeddings, names, sim, sim_centered, layer}
 failed = {}    # model_name -> message d'erreur
 
 for name in MODELS_TO_TEST:
     try:
-        embeddings, names = get_embeddings(
-            name, wav_dir, run_tag, force=FORCE_RECOMPUTE)
+        _layer = MODEL_LAYERS.get(name)
+        if _layer is not None:
+            # Lecture du cache multi-layer (independant du `layer` de
+            # embed_cfg) : on n'ajoute que le chargement numpy, aucun forward.
+            _embs_by_layer, names, _ = get_embeddings_all_layers(
+                name, wav_dir, run_tag, force=False)
+            if _layer not in _embs_by_layer:
+                raise KeyError(
+                    f"layer {_layer} absent du cache multi-layer de {name} "
+                    f"(disponibles : {sorted(_embs_by_layer)}) ; relancer la "
+                    f"cellule 9 avec force=True pour l'ajouter au cache.")
+            embeddings = _embs_by_layer[_layer]
+        else:
+            embeddings, names = get_embeddings(
+                name, wav_dir, run_tag, force=FORCE_RECOMPUTE)
         results[name] = {
             "embeddings": embeddings,
             "names": names,
             "sim": compute_sim(embeddings),
             "sim_centered": compute_sim(center_l2(embeddings)),
+            "layer": _layer,
         }
     except Exception as e:
         failed[name] = repr(e)
@@ -154,6 +187,9 @@ if not results:
 # %% Cellule 6 - Comparatif qualite : brut vs centre + L2
 # Trois tableaux : (a) brut, (b) centre, (c) delta signe. Le delta est la
 # seule colonne qui compte pour decider si le centrage vaut le coup.
+# La colonne `layer` rappelle la couche reellement utilisee pour chaque
+# modele ("def." = layer par defaut de `embed_cfg`, sinon la couche imposee
+# via `MODEL_LAYERS` dans la cellule 5).
 from benchmark_metrics import geometry_report
 
 summary = {}
@@ -166,32 +202,39 @@ for name in results:
             f"{name} (centre)", r["names"], r["sim_centered"]),
     }
 
+
+def _layer_label(name):
+    _lyr = results[name].get("layer")
+    return "def." if _lyr is None else str(_lyr)
+
+
 print("\n=== Comparatif (brut) ===")
-print(f"{'modele':22s} {'n':>4s} {'dim':>4s} "
+print(f"{'modele':22s} {'layer':>5s} {'n':>4s} {'dim':>4s} "
       f"{'kNN@1':>8s} {'kNN@5':>8s} {'AUC':>8s}")
 for name in results:
     r = results[name]
     s = summary[name]["raw"]
-    print(f"{name:22s} {r['embeddings'].shape[0]:4d} "
-          f"{r['embeddings'].shape[1]:4d} "
+    print(f"{name:22s} {_layer_label(name):>5s} "
+          f"{r['embeddings'].shape[0]:4d} {r['embeddings'].shape[1]:4d} "
           f"{s['knn@1']:8.3f} {s['knn@5']:8.3f} {s['auc']:8.3f}")
 
 print("\n=== Comparatif (centre + L2) ===")
-print(f"{'modele':22s} {'n':>4s} {'dim':>4s} "
+print(f"{'modele':22s} {'layer':>5s} {'n':>4s} {'dim':>4s} "
       f"{'kNN@1':>8s} {'kNN@5':>8s} {'AUC':>8s}")
 for name in results:
     r = results[name]
     s = summary[name]["centered"]
-    print(f"{name:22s} {r['embeddings'].shape[0]:4d} "
-          f"{r['embeddings'].shape[1]:4d} "
+    print(f"{name:22s} {_layer_label(name):>5s} "
+          f"{r['embeddings'].shape[0]:4d} {r['embeddings'].shape[1]:4d} "
           f"{s['knn@1']:8.3f} {s['knn@5']:8.3f} {s['auc']:8.3f}")
 
 print("\n=== Delta (centre - brut) ===")
-print(f"{'modele':22s} {'d_kNN@1':>9s} {'d_kNN@5':>9s} {'d_AUC':>9s}")
+print(f"{'modele':22s} {'layer':>5s} "
+      f"{'d_kNN@1':>9s} {'d_kNN@5':>9s} {'d_AUC':>9s}")
 for name in results:
     a = summary[name]["raw"]
     b = summary[name]["centered"]
-    print(f"{name:22s} "
+    print(f"{name:22s} {_layer_label(name):>5s} "
           f"{b['knn@1'] - a['knn@1']:>+9.3f} "
           f"{b['knn@5'] - a['knn@5']:>+9.3f} "
           f"{b['auc']   - a['auc']:>+9.3f}")
