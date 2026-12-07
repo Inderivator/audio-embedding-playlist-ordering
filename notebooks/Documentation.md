@@ -19,9 +19,46 @@ relatives à la capacité de rapprocher les morceaux d'un même genre :
 | `clap`            | référence retenue                             |
 | `mert_95m`        | comparé (sweep de layer effectué)             |
 | `mert_330m`       | comparé (sweep de layer effectué)             |
-| `muq_large`       | testé — résultats non consignés ici           |
+| `muq_large`       | comparé (2ᵉ meilleur derrière `clap`)         |
 | `larger_clap_music` | écarté (embeddings effondrés)               |
-| `musicfm`         | abandonné                                     |
+| `musicfm`         | abandonné (résultats du sweep non fiables)    |
+
+## Résultats comparatifs (brut vs centré + L2)
+
+Toutes les valeurs ci-dessous proviennent du script `Benchmark_Modèles.py`,
+cellules 5 et 6. Le cache disque reste brut : le centrage est recalculé à la
+lecture, jamais stocké, ce qui rend le toggle `USE_CENTERED_SIM` non
+invalidant.
+
+### Cosinus brut
+
+| modèle     | n  | dim  | kNN@1 | kNN@5 | AUC   |
+| ---------- | -- | ---- | ----- | ----- | ----- |
+| `clap`     | 60 | 512  | 0.967 | 0.800 | 0.934 |
+| `mert_95m` | 60 | 768  | 0.700 | 0.520 | 0.670 |
+| `mert_330m`| 60 | 1024 | 0.733 | 0.587 | 0.767 |
+| `muq_large`| 60 | 1024 | 0.817 | 0.783 | 0.901 |
+| `musicfm`  | 60 | 1024 | 0.733 | 0.563 | 0.826 |
+
+### Cosinus sur embeddings centrés + L2
+
+| modèle     | n  | dim  | kNN@1 | kNN@5 | AUC   |
+| ---------- | -- | ---- | ----- | ----- | ----- |
+| `clap`     | 60 | 512  | 0.933 | 0.823 | 0.942 |
+| `mert_95m` | 60 | 768  | 0.700 | 0.563 | 0.800 |
+| `mert_330m`| 60 | 1024 | 0.767 | 0.607 | 0.849 |
+| `muq_large`| 60 | 1024 | 0.850 | 0.797 | 0.921 |
+| `musicfm`  | 60 | 1024 | 0.767 | 0.607 | 0.857 |
+
+### Delta (centré − brut)
+
+| modèle     | Δ kNN@1 | Δ kNN@5 | Δ AUC  |
+| ---------- | ------- | ------- | ------ |
+| `clap`     | −0.033  | +0.023  | +0.008 |
+| `mert_95m` | +0.000  | +0.043  | +0.131 |
+| `mert_330m`| +0.033  | +0.020  | +0.082 |
+| `muq_large`| +0.033  | +0.013  | +0.020 |
+| `musicfm`  | +0.033  | +0.043  | +0.030 |
 
 ## Normalisation `center_l2`
 
@@ -29,22 +66,63 @@ relatives à la capacité de rapprocher les morceaux d'un même genre :
 C'est un post-traitement appliqué **en plus** du cosinus brut, jamais à la
 place : le cache disque reste brut, le centrage est calculé à la lecture.
 
-Il est calculé pour **tous** les modèles chargés dans `Benchmark_Modèles.py`
-(cellule 5), mais n'a été chiffré que sur `clap` à ce stade. Sur cette
-référence, le gain est réel mais modéré :
+L'intuition : les embeddings pré-entraînés sont souvent **anisotropes** (tous
+concentrés dans un cône de la sphère unité), ce qui fait que le cosinus entre
+deux morceaux quelconques reste artificiellement élevé. Retirer la moyenne
+puis renormaliser ré-étale les vecteurs autour de l'origine et « rend » au
+cosinus son pouvoir discriminant sur la direction propre de la playlist.
 
-| `clap`      | brut  | centré + L2 |
-| ----------- | ----- | ----------- |
-| kNN@1       | 0.967 | —           |
-| kNN@5       | 0.800 | 0.823       |
-| AUC         | 0.934 | 0.942       |
+### Ce que montrent les deltas
 
-Gain suffisant pour conserver le centrage dans les étapes suivantes :
-`USE_CENTERED_SIM = True`, et le sweep de layer est lancé en centré + L2.
+Le centrage est **globalement bénéfique** mais son effet dépend fortement du
+modèle :
+
+- **AUC systématiquement améliorée** (+0.008 à +0.131). C'est la métrique la
+  plus robuste pour un tri « vibe » à l'échelle de la playlist entière :
+  chaque modèle gagne en séparabilité même→genre-différent.
+- **Le gain d'AUC est massif sur les MERT** (`mert_95m` +0.131,
+  `mert_330m` +0.082) : ce sont les modèles les plus anisotropes du lot, donc
+  ceux que le centrage « déplie » le plus. Sans centrage, `mert_95m` plafonne
+  à AUC 0.670 — pratiquement inutilisable.
+- **`muq_large` gagne peu** (+0.020 d'AUC) car son espace brut est déjà bien
+  structuré (AUC 0.901 d'emblée) : c'est le signe d'embeddings déjà peu
+  anisotropes.
+- **`clap` est le seul à perdre sur kNN@1** (−0.033, 0.967 → 0.933). C'est un
+  artefact de saturation : à 0.967, le brut est quasi parfait sur le 1-NN ;
+  le centrage, en ré-étalant les distances, fait basculer un ou deux cas
+  limites. En contrepartie, kNN@5 **et** AUC progressent, ce qui est l'usage
+  réel (on regarde toujours plus d'un voisin pour trier).
+
+### Décision
+
+Centrage conservé : `USE_CENTERED_SIM = True`, et le sweep de layer est lancé
+en centré + L2. Le gain sur l'AUC est trop net (surtout pour les MERT) pour
+s'en passer, et la perte apparente sur `clap` kNN@1 est une saturation
+cosmétique, pas une perte d'information.
 
 Le cas `larger_clap_music` confirme la limite de l'approche : le centrage n'y
 apporte qu'un gain marginal (+0.017 sur kNN@1) car le problème est en amont
 (embeddings plats), pas dans l'anisotropie.
+
+## Classement
+
+Sur le cosinus centré + L2 (vue retenue pour le tri) :
+
+1. **`clap`** — 0.933 / 0.823 / 0.942. Reste la référence sur kNN@5 et AUC.
+   Seul bémol : son kNN@1 centré (0.933) est en dessous de son brut (0.967),
+   mais cela reste très supérieur à tous les autres.
+2. **`muq_large`** — 0.850 / 0.797 / 0.921. Deuxième à tous les niveaux,
+   gagne à peine au centrage (espace déjà bien structuré). Candidat sérieux
+   comme alternative, voire en complément (ensembling possible).
+3. **`mert_330m`** — 0.767 / 0.607 / 0.849. Meilleur que `mert_95m` à taille
+   supérieure, mais reste loin de `clap` et `muq_large`.
+4. **`mert_95m`** — 0.700 / 0.563 / 0.800. Le plus faible des quatre
+   conservés ; ne doit son salut qu'au centrage (+0.131 d'AUC).
+5. **`musicfm`** — 0.767 / 0.607 / 0.857. Chiffres plausibles mais **sweep
+   non fiable** (cf. section « MusicFM ») → abandonné par précaution.
+
+Le verdict est stable : `clap` en référence, `muq_large` en challenger,
+`mert_*` en secours ou pour un ensembling, `musicfm` mis de côté.
 
 ## Sweep de layer
 
@@ -113,11 +191,20 @@ sélection de couche ne produit pas d'embeddings distincts sur ce clone :
 la sortie du sweep est un artefact, pas une mesure.
 
 Décision : **on arrête l'investigation**. MusicFM reste derrière `clap` et
-les deux MERT de toute façon, et le corriger demanderait de modifier la
-façade du modèle pour un gain nul. Retiré de `SWEEP_TARGETS`.
+`muq_large` de toute façon, et le corriger demanderait de modifier la façade
+du modèle pour un gain nul. Retiré de `SWEEP_TARGETS`.
+
+Remarque : les chiffres de `musicfm` dans le tableau comparatif (brut et
+centré) proviennent de la **cellule 6**, pas du sweep — ils sont donc
+plausibles, mais comme le modèle ne permet pas de choisir une couche, on ne
+sait pas sur quelle représentation ils ont été mesurés. Ils ne servent qu'à
+situer musicfm malgré tout, pas à le retenir.
 
 ## À compléter
 
-- Résultats `muq_large` (brut vs centré, et éventuellement sweep si
-  `output_hidden_states` est exploitable sur ce modèle).
-- Comparatif kNN@1 centré pour `clap` (valeur manquante dans le tableau).
+- Sweep de layer sur `muq_large` (si `output_hidden_states` est exploitable
+  sur ce modèle) : `muq_large` étant 2ᵉ au classement, un sweep pourrait le
+  repositionner face à `clap`.
+- Test de combinaison `clap` + `muq_large` (concatenation / moyenne des
+  embeddings centrés) pour voir si les deux modèles apportent de
+  l'information complémentaire.
