@@ -12,8 +12,9 @@
 # Utilise `parse_name` / `find_track` de `data_prep` (meme dossier).
 #
 # Pour l'exploration interactive, preferer `build_explorer(results)` : il
-# construit un arbre de widgets stable (modele + reference + k) SANS imbriquer
-# d'`Output`, ce qui evite le bug "reference figee sur le 1er morceau".
+# construit un arbre de widgets stable (modele + reference + k) qui met a jour
+# deux `go.FigureWidget` EN PLACE (aucun `Output`, aucune sortie recreee), ce
+# qui evite le bug "reference figee" ET l'empilement de figures.
 
 # %% Cellule 1 - Imports
 import numpy as np
@@ -108,7 +109,8 @@ def center_l2(embeddings):
 
 
 # %% Cellule 3 - Heatmap globale
-def plot_heatmap(names, sim, title=None):
+def _build_heatmap_figure(names, sim, title=None):
+    """Construit la heatmap et retourne le `go.Figure` (sans l'afficher)."""
     import plotly.graph_objects as go
 
     names = [str(n) for n in names]
@@ -126,9 +128,13 @@ def plot_heatmap(names, sim, title=None):
         template="plotly_white", width=1000, height=950,
         xaxis=dict(tickangle=-90, tickfont=dict(size=8)),
         yaxis=dict(visible=False, autorange="reversed", tickfont=dict(size=8)))
+    return fig
+
+
+def plot_heatmap(names, sim, title=None):
     # `display(fig)` (et non `fig.show()`) : respecte un contexte
     # `with output:` / `widgets.Output`, indispensable pour les widgets.
-    display(fig)
+    display(_build_heatmap_figure(names, sim, title=title))
 
 
 # %% Cellule 4 - Radial plot des k plus proches voisins
@@ -247,17 +253,23 @@ def build_explorer(results, k0=15):
     Structure (tous au niveau racine, AUCUN `Output` imbrique) :
 
         [ Modele ]                         <- Dropdown
-        [ heatmap du modele courant ]      <- Output #1
+        [ heatmap du modele courant ]      <- FigureWidget (maj en place)
         [ Reference (morceau) ]            <- Dropdown
         [ Top k ]                          <- IntSlider
-        [ radial des voisins ]             <- Output #2
+        [ radial des voisins ]             <- FigureWidget (maj en place)
 
     - Changer de modele met a jour les options du Dropdown "Reference" et
       redessine heatmap + radial.
     - Changer de morceau / de k redessine uniquement le radial.
 
-    Renvoie le `VBox` a passer a `display(...)`. Ce design evite le bug des
-    `Output` imbriques qui fige la reference sur le premier morceau.
+    Les deux figures sont des `go.FigureWidget` creees UNE SEULE FOIS puis
+    mises a jour EN PLACE via leurs attributs `.data` / `.layout` : aucune
+    nouvelle sortie n'est emise a chaque interaction, donc rien ne s'empile et
+    les menus ne bougent pas (pas de "drift"). Si l'extension widget plotly est
+    indisponible (IDE restreint), on retombe sur un `Output` reutilise vide a
+    chaque rendu via `clear_output(wait=True)`.
+
+    Renvoie le `VBox` a passer a `display(...)`.
     """
     import ipywidgets as widgets
     import plotly.graph_objects as go
@@ -282,33 +294,68 @@ def build_explorer(results, k0=15):
         value=k0, min=3, max=max(3, min(40, len(first_names) - 1)),
         description="Top k :", continuous_update=False)
 
-    heat_out = widgets.Output()
-    radial_out = widgets.Output()
-
     state = {
         "names": first_names,
         "sim": results[first]["sim"],
         "updating": False,
     }
 
+    def _heat_figure():
+        return _build_heatmap_figure(
+            state["names"], state["sim"],
+            title=(f"Similarite cosinus - {w_model.value} "
+                   "(triee par genre)"))
+
+    def _radial_figure():
+        traces, layout = _build_radial(
+            state["names"], state["sim"], w_song.value, w_k.value,
+            model_label=w_model.value)
+        return go.Figure(data=traces, layout=layout)
+
+    class _LiveFigure:
+        """Figure mise a jour EN PLACE (aucun empilement de sorties).
+
+        Voie nominale : `go.FigureWidget` dont on reecrit `.data` et `.layout`
+        a chaque rendu (meme objet, donc pas de nouvelle sortie). Repli si
+        `FigureWidget` ne peut pas etre construit : un `Output` reutilise,
+        vide a chaque rendu.
+        """
+
+        def __init__(self, fig):
+            self._widget = None
+            self._out = None
+            try:
+                self._widget = go.FigureWidget(fig)
+            except Exception:
+                self._out = widgets.Output()
+                with self._out:
+                    display(fig)
+
+        def update(self, fig):
+            if self._widget is not None:
+                # Reecriture en place : meme widget, aucune nouvelle sortie.
+                self._widget.data = fig.data
+                self._widget.layout = fig.layout
+            else:
+                with self._out:
+                    self._out.clear_output(wait=True)
+                    display(fig)
+
+        @property
+        def element(self):
+            return (self._widget if self._widget is not None
+                    else self._out)
+
+    heat_live = _LiveFigure(_heat_figure())
+    radial_live = _LiveFigure(_radial_figure())
+
     def _render_heatmap():
-        with heat_out:
-            heat_out.clear_output(wait=True)
-            plot_heatmap(
-                state["names"], state["sim"],
-                title=(f"Similarite cosinus - {w_model.value} "
-                       "(triee par genre)"))
+        heat_live.update(_heat_figure())
 
     def _render_radial():
         if w_song.value is None:
             return
-        traces, layout = _build_radial(
-            state["names"], state["sim"], w_song.value, w_k.value,
-            model_label=w_model.value)
-        fig = go.Figure(data=traces, layout=layout)
-        with radial_out:
-            radial_out.clear_output(wait=True)
-            display(fig)
+        radial_live.update(_radial_figure())
 
     def _on_track(*_):
         if state["updating"]:
@@ -333,10 +380,8 @@ def build_explorer(results, k0=15):
     w_song.observe(_on_track, names="value")
     w_k.observe(_on_track, names="value")
 
-    _render_heatmap()
-    _render_radial()
-
-    return widgets.VBox([w_model, heat_out, w_song, w_k, radial_out])
+    return widgets.VBox([
+        w_model, heat_live.element, w_song, w_k, radial_live.element])
 
 
 # %% Cellule 6 - Sweep de layer
