@@ -50,17 +50,17 @@ for _p in (_HERE / "notebooks", _HERE, Path.cwd() / "notebooks", Path.cwd()):
 
 
 # %% Cellule 2 - Configuration
-PLAYLIST_NAME = "Playlist_Test"
+PLAYLIST_NAME = "Party house"
 SUBDIRS = ()                        # () = tous les sous-dossiers
 
-# Modeles a comparer. `mert_95m` correspond a l'ancien "mert".
+# Modeles a comparer.
 MODELS_TO_TEST = [
-    "clap",
-    "mert_95m",
-    "mert_330m",
-    "muq_large",
-    "musicfm",
+    "clap"
 ]
+# "mert_95m",
+#     "mert_330m",
+#     "muq_large",
+#     "musicfm",
 
 FORCE_RECOMPUTE = False             # True = recalcule les embeddings
 FREE_MODEL_AFTER_EMBED = True       # libere la RAM/VRAM apres chaque modele
