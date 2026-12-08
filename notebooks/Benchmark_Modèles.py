@@ -254,6 +254,122 @@ _explore_results = {
 display(build_explorer(_explore_results))
 
 
+# %% Cellule 7-B - Top des paires les plus similaires (par modele)
+# Affiche les `TOPK_PAIRS` paires d'indices les plus proches selon la sim
+# retenue (USE_CENTERED_SIM). Utile pour diagnostiquer sans recalcul :
+#   - mode sequentiel : les top paires ont-elles un |i-j| petit ?
+#                        (si oui => le modele capte bien l'ordre manuel)
+#   - mode genre      : les top paires partagent-elles le meme genre ?
+#                        + precision@K affichee en bas.
+# Ne recalcule RIEN : lit uniquement `results` deja en memoire (cellule 5).
+import re
+
+TOPK_PAIRS = 25       # paires affichees par modele
+TOPK_MODEL = None     # None = tous les modeles ; sinon nom exact d'un modele
+TOPK_MIN_GAP = 0      # sequentiel : ignore |i-j| <= TOPK_MIN_GAP
+TOPK_PLOT = True      # ajoute un barplot horizontal par modele
+
+_sim_key_top = "sim_centered" if globals().get("USE_CENTERED_SIM", True) else "sim"
+print(f"top paires sur : {_sim_key_top}")
+
+
+def _nat_index(name):
+    m = re.search(r"(\d+)", str(name))
+    return int(m.group(1)) if m else None
+
+
+def _genre_of(name):
+    s = str(name)
+    return s.split("__", 1)[0] if "__" in s else None
+
+
+def _detect_mode_top(names):
+    for n in names:
+        if _genre_of(n) is None:
+            return "sequentiel"
+    return "genre"
+
+
+def _short(s, n=42):
+    s = str(s)
+    return s if len(s) <= n else s[: n - 1] + "\u2026"
+
+
+def _top_pairs(sim, names, topk, min_gap=0):
+    n = len(names)
+    nats = [_nat_index(x) for x in names]
+    pairs = []
+    for i in range(n):
+        for j in range(i + 1, n):
+            if min_gap > 0 and nats[i] is not None and nats[j] is not None:
+                if abs(nats[i] - nats[j]) <= min_gap:
+                    continue
+            pairs.append((float(sim[i, j]), i, j))
+    pairs.sort(key=lambda t: -t[0])
+    return pairs[:topk]
+
+
+_models_to_show = [TOPK_MODEL] if TOPK_MODEL else list(results.keys())
+
+for _name in _models_to_show:
+    if _name not in results:
+        print(f"[skip] modele {_name!r} absent de `results`")
+        continue
+    _r = results[_name]
+    _names = _r["names"]
+    _sim = _r[_sim_key_top]
+    _mode = _detect_mode_top(_names)
+    _pairs = _top_pairs(_sim, _names, TOPK_PAIRS, TOPK_MIN_GAP)
+
+    print(f"\n=== {_name} ({_mode}) - top {TOPK_PAIRS} paires ===")
+    if _mode == "sequentiel":
+        print(f"{'#':>3s} {'sim':>7s} {'|i-j|':>6s}  "
+              f"{'#i':>4s} {'#j':>4s}  morceau_i  /  morceau_j")
+    else:
+        print(f"{'#':>3s} {'sim':>7s} {'same':>4s}  "
+              f"{'#i':>4s} {'#j':>4s}  morceau_i  /  morceau_j")
+
+    _same = 0
+    for _rank, (_s, _i, _j) in enumerate(_pairs, 1):
+        if _mode == "sequentiel":
+            _ii, _jj = _nat_index(_names[_i]), _nat_index(_names[_j])
+            _gap = (abs(_ii - _jj)
+                    if _ii is not None and _jj is not None else -1)
+            print(f"{_rank:3d} {_s:7.3f} {_gap:6d}  "
+                  f"{_i:4d} {_j:4d}  {_names[_i]}  /  {_names[_j]}")
+        else:
+            _gi, _gj = _genre_of(_names[_i]), _genre_of(_names[_j])
+            _ok = _gi == _gj
+            _same += int(_ok)
+            print(f"{_rank:3d} {_s:7.3f} {'oui' if _ok else 'non':>4s}  "
+                  f"{_i:4d} {_j:4d}  {_names[_i]}  /  {_names[_j]}")
+
+    if _mode == "genre" and _pairs:
+        print(f"\nprecision@top{len(_pairs)} (meme genre) : "
+              f"{_same}/{len(_pairs)} = {_same / len(_pairs):.2f}")
+
+    if TOPK_PLOT and _pairs:
+        try:
+            import matplotlib.pyplot as plt
+            _labels = [_short(f"{_names[i]} / {_names[j]}")
+                       for _, i, j in _pairs][::-1]
+            _vals = [s for s, _, _ in _pairs][::-1]
+            _fig, _ax = plt.subplots(
+                figsize=(8, max(3.0, 0.28 * len(_vals))))
+            _ax.barh(range(len(_vals)), _vals,
+                     color="#4c72b0", alpha=0.85)
+            _ax.set_yticks(range(len(_vals)))
+            _ax.set_yticklabels(_labels, fontsize=7)
+            _ax.set_xlabel(f"similarite ({_sim_key_top})")
+            _ax.set_title(
+                f"{_name} - top {len(_vals)} paires similaires")
+            _ax.grid(axis="x", alpha=0.3)
+            _fig.tight_layout()
+            plt.show()
+        except Exception as _e:
+            print(f"[plot skip] {_e}")
+
+
 # %% Cellule 8 - Diagnostics (AUCUN recalcul d'embeddings)
 # Tous les diagnostics ci-dessous lisent UNIQUEMENT les sims deja en
 # memoire, ou recharge en un `np.load()` depuis le cache disque.
