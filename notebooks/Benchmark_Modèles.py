@@ -8,26 +8,26 @@
 # Ce script NE produit PAS d'algorithme de tri : il evalue uniquement les
 # embeddings.
 #
+# **Deux types de playlists sont supportes, sans configuration :**
+#   - etiquetee (`Playlist_Test`) : sous-dossiers = genres, noms au format
+#     `genre__titre`. Donne kNN-genre / AUC-genre / matrice de confusion.
+#   - non etiquetee (`Party house`) : morceaux numerotes a plat, pas de
+#     `__`. Donne seq_corr / seq_kNN@1 / seq_kNN@5 (hypothese "numeros
+#     proches = sonorites proches"). La heatmap est triee par ordre
+#     numerique naturel.
+# Le mode est detecte automatiquement par `benchmark_metrics`.
+#
 # Pipeline :
-#   1. `data_prep.ensure_wavs` garantit les WAV (idempotent, deja convertis).
-#   2. `model_zoo.get_embeddings` calcule OU recharge depuis le cache. Le cache
-#      est cle par (modele, playlist, embed_cfg, model_kwargs, version) :
-#      changer de playlist, d'hyperparametre d'embedding, d'option de pooling
-#      ou de logique d'embedding recalcule CE modele ; changer de metrique NON.
-#   3. Rapport de geometrie par modele + tableau comparatif.
+#   1. `data_prep.ensure_wavs` garantit les WAV (idempotent).
+#   2. `model_zoo.get_embeddings` calcule OU recharge depuis le cache.
+#   3. Rapport de geometrie par modele + tableau comparatif (mode auto).
 #   4. Selection du modele a explorer visuellement.
 #   5. Diagnostics (cellule 8, sans recalcul).
-#   6. Sweep de layer sur mert_95m / mert_330m / musicfm (cellules 9-10),
-#      qui realise UN SEUL forward par morceau et cache les couches.
-#
-# Les modeles sont liberes (RAM/VRAM) apres chaque calcul d'embeddings pour
-# pouvoir enchainer MERT-330M / MuQ-large / MusicFM sur la meme machine.
+#   6. Sweep de layer sur mert_95m / mert_330m / musicfm (cellules 9-10).
 #
 # RAPPEL : les modules .py (`model_zoo`, `data_prep`, `benchmark_metrics`,
-# `clap_diagnostics`) s'executent a l'import. Il ne faut PAS lancer leurs
-# cellules a la main. Si un modele est signale "inconnu" alors qu'il est dans
-# `MODELS_TO_TEST`, c'est qu'un ancien `model_zoo` est encore en cache dans le
-# kernel Jupyter : redemarrer le kernel, puis relancer les cellules 1 -> 4.
+# `clap_diagnostics`) s'executent a l'import. Si un modele est signale
+# "inconnu" alors qu'il est dans `MODELS_TO_TEST`, redemarrer le kernel.
 
 # %% Cellule 1 - Bootstrap des imports
 # Permet d'importer data_prep/model_zoo/benchmark_metrics/clap_diagnostics
@@ -44,46 +44,24 @@ for _p in (_HERE / "notebooks", _HERE, Path.cwd() / "notebooks", Path.cwd()):
     if (_p / "data_prep.py").exists() and str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-# `center_l2` (centrage + renorm L2) est desormais fourni par
-# `benchmark_metrics.center_l2` : plus de def locale, une seule source de
-# verite pour la version utilisee par le sweep et par les cellules ci-dessous.
-
 
 # %% Cellule 2 - Configuration
 PLAYLIST_NAME = "Party house"
-SUBDIRS = ()                        # () = tous les sous-dossiers
+SUBDIRS = ()                        # () = tous les sous-dossiers / a plat
 
-# Modeles a comparer.
-MODELS_TO_TEST = [
-    "clap"
-]
-# "mert_95m",
-#     "mert_330m",
-#     "muq_large",
-#     "musicfm",
+MODELS_TO_TEST = ["clap"]
 
 FORCE_RECOMPUTE = False             # True = recalcule les embeddings
 FREE_MODEL_AFTER_EMBED = True       # libere la RAM/VRAM apres chaque modele
 
-# Centrage + renorm L2 : calcule EN PLUS du cosinus brut, jamais a la place.
-# Le cache disque reste brut => aucune invalidation, tous les embeddings sont
-# relus tels quels puis transformes post-load. Ce toggle choisit UNIQUEMENT la
-# version utilisee par l'exploration visuelle (cellule 7), par les
-# diagnostics niveau 1 (cellule 8) et par le sweep de layer (cellules 9-10) ;
+# Centrage + renorm L2 : calcule EN PLUS, jamais a la place. Le cache disque
+# reste brut => pas d'invalidation. Ce toggle choisit la version utilisee par
+# la cellule 7, les diagnostics niveau 1 (cellule 8) et le sweep (9-10) ;
 # la cellule 6 affiche TOUJOURS les deux.
 USE_CENTERED_SIM = True
 
-# Pour tester un pooling CLAP alternatif sans invalider les autres caches,
-# ajouter `"model_kwargs": {"clap_pool": "mean_hidden"}` au modele concerne
-# dans `model_zoo.MODELS`, ou basculer dynamiquement (voir cellule 8,
-# `clap_pool_ablation`). Une valeur non vide cree un sous-dossier de cache
-# dedie, donc les autres modeles ne sont pas affectes.
-
 
 # %% Cellule 3 - Verification du registre de modeles
-# Garde-fou contre le cas classique : un kernel Jupyter qui a deja importe un
-# ANCIENNE version de model_zoo (a 2 modeles) garde l'ancien objet en memoire.
-# On affiche le fichier reellement importe et on valide les noms demandes.
 import model_zoo
 from model_zoo import available_models
 
@@ -97,12 +75,7 @@ if _unknown:
         f"Modele(s) absent(s) du registre : {_unknown}\n"
         f"Disponibles : {_known}\n"
         f"Fichier importe : {Path(model_zoo.__file__).resolve()}\n"
-        "Correctifs possibles :\n"
-        "  1) Redemarrer le kernel Jupyter (un module deja importe n'est "
-        "jamais rechargé).\n"
-        "  2) Verifier que le fichier ci-dessus est bien "
-        "notebooks/model_zoo.py (et pas une copie ailleurs).\n"
-        "  3) Relancer la cellule 1 (bootstrap) puis cette cellule."
+        "Redemarrer le kernel puis relancer les cellules 1 -> 3."
     )
 
 
@@ -115,30 +88,20 @@ print(f"Run tag  : {run_tag}")
 
 
 # %% Cellule 5 - Embeddings + similarite (brut + centre) avec cache
-# Un echec sur un modele (paquet manquant, OOM, etc.) n'arrete pas les autres.
-# On stocke les DEUX sims : `sim` (cosine brute, ref. historique) et
-# `sim_centered` (cosine sur embeddings centres + L2). Le cache disque n'est
-# jamais modifie : centrage applique post-load, donc pas d'invalidation.
+# Un echec sur un modele n'arrete pas les autres.
+# Le cache disque n'est jamais modifie : centrage applique post-load.
 #
-# `MODEL_LAYERS` impose une couche PRECISE pour certains modeles, au lieu du
-# `layer` par defaut de `embed_cfg` (qui correspond a la DERNIERE couche
-# cachee : 12 pour mert_95m, 24 pour mert_330m). La couche est extraite du
-# cache multi-layer deja rempli par la cellule 9 (`get_embeddings_all_layers`,
-# INDEPENDANT du `layer` de `embed_cfg`) : AUCUN recalcul d'embeddings, aucun
-# forward. Valeur None = garder le layer par defaut (cache mono-couche).
+# `MODEL_LAYERS` impose une couche PRECISE pour certains modeles via le cache
+# multi-layer (cellule 9). Laisser `{}` quand on n'a pas encore rempli ce
+# cache : sinon `get_embeddings_all_layers` leve `KeyError` et le modele
+# tombe dans `failed`. Sur une nouvelle playlist, `{}` est le bon choix par
+# defaut ; on peut renseigner des couches apres avoir lance la cellule 9.
 from model_zoo import get_embeddings, get_embeddings_all_layers, unload_model
 from benchmark_metrics import compute_sim, center_l2
 
-# Couches retenues d'apres le sweep de la cellule 9 (metriques centrees) :
-#   mert_95m  : layer 7  -> 0.867 / 0.720 / 0.901 (best kNN@1, kNN@5 et AUC
-#               quasi au niveau du layer 6) ; le defaut (12) donnait
-#               0.700 / 0.563 / 0.800.
-#   mert_330m : layer 10 -> 0.817 / 0.773 / 0.888 (best kNN@5, kNN@1 a
-#               egalite avec 8/9, AUC a ~0.001 de 9) ; le defaut (24) donnait
-#               0.767 / 0.607 / 0.849.
 MODEL_LAYERS = {
-    "mert_95m": 7,
-    "mert_330m": 10,
+    # "mert_95m": 7,
+    # "mert_330m": 10,
 }
 
 results = {}   # model_name -> {embeddings, names, sim, sim_centered, layer}
@@ -148,8 +111,6 @@ for name in MODELS_TO_TEST:
     try:
         _layer = MODEL_LAYERS.get(name)
         if _layer is not None:
-            # Lecture du cache multi-layer (independant du `layer` de
-            # embed_cfg) : on n'ajoute que le chargement numpy, aucun forward.
             _embs_by_layer, names, _ = get_embeddings_all_layers(
                 name, wav_dir, run_tag, force=False)
             if _layer not in _embs_by_layer:
@@ -184,12 +145,11 @@ if not results:
     raise RuntimeError("Aucun modele n'a pu produire d'embeddings.")
 
 
-# %% Cellule 6 - Comparatif qualite : brut vs centre + L2
-# Trois tableaux : (a) brut, (b) centre, (c) delta signe. Le delta est la
-# seule colonne qui compte pour decider si le centrage vaut le coup.
-# La colonne `layer` rappelle la couche reellement utilisee pour chaque
-# modele ("def." = layer par defaut de `embed_cfg`, sinon la couche imposee
-# via `MODEL_LAYERS` dans la cellule 5).
+# %% Cellule 6 - Comparatif qualite : brut vs centre + L2 (mode auto)
+# Les colonnes affichees dependent de la playlist :
+#   - etiquetee    : kNN@1, kNN@5, AUC
+#   - non etiquetee: seq_corr, seq_kNN@1, seq_kNN@5
+# Les valeurs NaN sont rendues `--` (utile en mode mixte ou n trop petit).
 from benchmark_metrics import geometry_report
 
 summary = {}
@@ -208,43 +168,81 @@ def _layer_label(name):
     return "def." if _lyr is None else str(_lyr)
 
 
-print("\n=== Comparatif (brut) ===")
-print(f"{'modele':22s} {'layer':>5s} {'n':>4s} {'dim':>4s} "
-      f"{'kNN@1':>8s} {'kNN@5':>8s} {'AUC':>8s}")
-for name in results:
-    r = results[name]
-    s = summary[name]["raw"]
-    print(f"{name:22s} {_layer_label(name):>5s} "
-          f"{r['embeddings'].shape[0]:4d} {r['embeddings'].shape[1]:4d} "
-          f"{s['knn@1']:8.3f} {s['knn@5']:8.3f} {s['auc']:8.3f}")
+def _mode_of(name):
+    return ("sequentiel" if "seq_corr" in summary[name]["raw"]
+            else "genre")
 
-print("\n=== Comparatif (centre + L2) ===")
-print(f"{'modele':22s} {'layer':>5s} {'n':>4s} {'dim':>4s} "
-      f"{'kNN@1':>8s} {'kNN@5':>8s} {'AUC':>8s}")
-for name in results:
-    r = results[name]
-    s = summary[name]["centered"]
-    print(f"{name:22s} {_layer_label(name):>5s} "
-          f"{r['embeddings'].shape[0]:4d} {r['embeddings'].shape[1]:4d} "
-          f"{s['knn@1']:8.3f} {s['knn@5']:8.3f} {s['auc']:8.3f}")
+
+def _columns(name):
+    """(cle, entete) des metriques a afficher pour ce modele."""
+    if _mode_of(name) == "sequentiel":
+        return [("seq_corr", "seq_corr"),
+                ("seq_knn@1", "seq_kNN@1"),
+                ("seq_knn@5", "seq_kNN@5")]
+    return [("knn@1", "kNN@1"),
+            ("knn@5", "kNN@5"),
+            ("auc", "AUC")]
+
+
+def _fmt(x, width=10, prec=3):
+    try:
+        xv = float(x)
+    except (TypeError, ValueError):
+        return f"{'--':>{width}s}"
+    if xv != xv:  # NaN
+        return f"{'--':>{width}s}"
+    return f"{xv:>{width}.{prec}f}"
+
+
+def _print_block(title, block):
+    print(f"\n=== {title} ===")
+    for name in results:
+        r = results[name]
+        cols = _columns(name)
+        head = "".join(f"{h:>10s}" for _, h in cols)
+        row = "".join(_fmt(block[name][k]) for k, _ in cols)
+        print(f"{name:22s} {_layer_label(name):>5s} "
+              f"{r['embeddings'].shape[0]:4d} "
+              f"{r['embeddings'].shape[1]:4d} {head}{row}")
+
+
+_print_block("Comparatif (brut)", {n: summary[n]["raw"] for n in results})
+_print_block("Comparatif (centre + L2)",
+             {n: summary[n]["centered"] for n in results})
 
 print("\n=== Delta (centre - brut) ===")
-print(f"{'modele':22s} {'layer':>5s} "
-      f"{'d_kNN@1':>9s} {'d_kNN@5':>9s} {'d_AUC':>9s}")
 for name in results:
     a = summary[name]["raw"]
     b = summary[name]["centered"]
-    print(f"{name:22s} {_layer_label(name):>5s} "
-          f"{b['knn@1'] - a['knn@1']:>+9.3f} "
-          f"{b['knn@5'] - a['knn@5']:>+9.3f} "
-          f"{b['auc']   - a['auc']:>+9.3f}")
+    cols = _columns(name)
+    head = "".join(f"{'d_' + h:>10s}" for _, h in cols)
+    deltas = []
+    for k, _ in cols:
+        try:
+            va = float(a.get(k, float("nan")))
+            vb = float(b.get(k, float("nan")))
+            deltas.append(vb - va)
+        except (TypeError, ValueError):
+            deltas.append(float("nan"))
+    row = "".join(_fmt(d) for d in deltas)
+    print(f"{name:22s} {_layer_label(name):>5s} {head}{row}")
+
+_modes = {_mode_of(n) for n in results}
+if _modes == {"sequentiel"}:
+    print("\nNote : playlist SANS genres etiquetes.")
+    print("  - seq_corr   : Spearman sim vs -|i-j| (1.0 = parfait)")
+    print("  - seq_kNN@1/5: voisins a |i-j| <= 5 dans l'ordre numerique")
+elif _modes == {"genre"}:
+    print("\nNote : playlist etiquetee (genres detectes).")
+else:
+    print("\nNote : modes mixtes dans `results` "
+          "(certains modeles sans labels, d'autres avec).")
 
 
 # %% Cellule 7 - Exploration visuelle (brut ou centre selon USE_CENTERED_SIM)
-# Un SEUL arbre de widgets stable (modele + reference + k), affiche au niveau
-# racine. Chaque changement met a jour les figures en place, sans recreer de
-# widgets ni imbriquer d'Output : c'est ce qui garantit que le Dropdown
-# "Reference" reste visible et que le radial s'actualise a chaque morceau.
+# Un SEUL arbre de widgets stable (modele + reference + k), sans recreer de
+# widgets ni imbriquer d'Output. La heatmap s'adapte automatiquement :
+# tri par genre si labels presents, sinon tri numerique naturel.
 from IPython.display import display
 from benchmark_metrics import build_explorer
 
@@ -257,30 +255,12 @@ display(build_explorer(_explore_results))
 
 
 # %% Cellule 8 - Diagnostics (AUCUN recalcul d'embeddings)
+# Tous les diagnostics ci-dessous lisent UNIQUEMENT les sims deja en
+# memoire, ou recharge en un `np.load()` depuis le cache disque.
 #
-# Tous les diagnostics ci-dessous lisent UNIQUEMENT `results[...]["sim"]`
-# (ou `sim_centered` selon USE_CENTERED_SIM), qui est deja en memoire, ou
-# recharge en un `np.load()` depuis le cache disque. AUCUN forward, AUCUNE
-# conversion, AUCUN telechargement de poids, sauf pour les etapes 1 et 2
-# ci-dessous (ablation et probe), explicites.
-#
-# PREREQUIS : les cellules 4 ET 5 doivent avoir ete executees dans le kernel
-# courant. Sinon `results` n'existe pas et les imports ci-dessous sont la
-# seule chose qui empeche les `NameError`. On les rend explicites pour que
-# le fallback "cache disque" fonctionne aussi dans un kernel neuf.
-#
-# Etapes sur `larger_clap_music` :
-#   - Niveau 1 (instantané)          : sims, hubness, rang effectif, gap genre
-#   - Niveau 2 (~5 s)                : diff de config entre les deux CLAP
-#   - Étape 1 (~30 s)                : ablation pooling pooler vs mean_hidden
-#   - Étape 2 (~2-3 min / modele)    : probe cible sur 2-4 paires
-#
-# Niveau 1 suffit pour le diagnostic principal. Les etapes ci-dessous en
-# commentaire/actives en bas, a lancer dans l'ordre.
-
+# PREREQUIS : cellules 4 ET 5 executees dans le kernel courant.
 import clap_diagnostics as diag
 
-# Imports requis par le fallback ci-dessous (kernel ou cellule 4/5 sautee).
 from data_prep import ensure_wavs
 from model_zoo import get_embeddings, cache_dir
 from benchmark_metrics import compute_sim
@@ -329,12 +309,7 @@ except NameError:
 
     if not _results:
         print("\n[WARN] aucun embedding disponible — diagnostics impossibles.")
-        print("Causes possibles :")
-        print("  - les cellules 4 et/ou 5 n'ont pas ete executees dans ce")
-        print("    kernel (le fallback ci-dessus a tente le cache disque) ;")
-        print("  - le cache disque est absent ou invalide (version/meta).")
         print("Action : relancer les cellules 4 puis 5, PUIS cette cellule.")
-        print("        (aucun recalcul de masse : force=False lit le cache).")
 
 # --- Vue alignee sur USE_CENTERED_SIM pour les diagnostics niveau 1 ---
 _sim_key = "sim_centered" if _use_centered else "sim"
@@ -351,59 +326,38 @@ _diag_results = {
 
 _wav_dir, _ = ensure_wavs(_playlist, _subdirs)
 
-# === Étape 1 (~30 s) : ablation pooling sur `larger_clap_music` ===
-# Compare `pooler` vs `mean_hidden` sur ~12 morceaux, sans ecriture cache
-# ni modification permanente de `MODELS` (la config est restauree en sortie).
-_ablation = diag.clap_pool_ablation(
-    model_name="larger_clap_music", wav_dir=_wav_dir, n_tracks=12)
-diag.clap_pool_ablation_report(_ablation)
+# === Etape 1 (~30 s) : ablation pooling sur `larger_clap_music` ===
+# A activer UNIQUEMENT pour une playlist etiquetee (compare des genres).
+# Desactive par defaut : inutile pour `Party house`.
+# _ablation = diag.clap_pool_ablation(
+#     model_name="larger_clap_music", wav_dir=_wav_dir, n_tracks=12)
+# diag.clap_pool_ablation_report(_ablation)
 
-# === Étape 2 (~2-3 min) : probe sur ~4 paires / modele ===
-# Pour tester `mean_hidden` ici, basculer temporairement avant de relancer :
-#     from model_zoo import MODELS
-#     MODELS["larger_clap_music"]["model_kwargs"] = {"clap_pool": "mean_hidden"}
-# Pour rendre le fix permanent, declarer
-#     "model_kwargs": {"clap_pool": "mean_hidden"}
-# dans la definition de `larger_clap_music` (model_zoo.py) et relancer la
-# cellule 5 avec FORCE_RECOMPUTE=True (un sous-dossier de cache dedie sera
-# cree, sans toucher aux autres modeles).
-_probe = diag.probe_forward(
-    models=("clap", "larger_clap_music"),
-    wav_dir=_wav_dir, n_pairs=4)
-diag.probe_report(_probe)
+# === Etape 2 (~2-3 min) : probe sur ~4 paires / modele ===
+# _probe = diag.probe_forward(
+#     models=("clap", "larger_clap_music"),
+#     wav_dir=_wav_dir, n_pairs=4)
+# diag.probe_report(_probe)
+
+print("\n[info] etapes 1 & 2 (ablation / probe) desactivees par defaut.")
+print("       Decommenter ci-dessus pour les activer (playlist etiquetee).")
 
 
 # %% Cellule 9 - Sweep de layer (mert_95m / mert_330m / musicfm)
-# Objectif : evaluer chaque couche cachee SANS repayer le forward pour chaque
-# layer. `get_embeddings_all_layers` fait UN SEUL forward par morceau et en
-# extrait toutes les couches (les transformers calculent tous les hidden
-# states dans la meme passe). Le cache multi-layer est INDEPENDANT du `layer`
-# de `embed_cfg` : changer le layer apres un sweep ne recalcule rien.
-#
-# Notes de cout (CPU) :
-#   - MERT (HF, `output_hidden_states=True`) : sweep quasi gratuit (meme
-#     cout qu'une seule couche, plus le pooling par couche ~negligeable).
-#   - MusicFM : la fast-path ne marche que si le clone installe propage
-#     correctement `output_hidden_states` a `get_latent` ; sinon fallback
-#     per-layer (1 forward / layer demande). On borne par defaut a
-#     [3, 6, 9, 12] pour eviter 12x le cout.
-#
-# Le parametre `layers` filtre les couches a garder (None = toutes). Utiliser
-# `force=True` pour etendre un cache partiel a de nouvelles couches.
+# Objectif : evaluer chaque couche cachee SANS repayer le forward pour
+# chaque layer. `get_embeddings_all_layers` fait UN SEUL forward par morceau
+# et en extrait toutes les couches. Le cache multi-layer est INDEPENDANT du
+# `layer` de `embed_cfg`.
 from model_zoo import get_embeddings_all_layers, unload_model
 from benchmark_metrics import sweep_layers_report, plot_sweep_layers
 
-# None = toutes les couches disponibles ; list = sous-ensemble.
 SWEEP_TARGETS = {
     "mert_95m": None,
     "mert_330m": None,
-    # `musicfm` : borné par defaut. Mettre `None` si vous savez que la
-    # fast-path marche sur votre clone (le script le signalera dans la
-    # sortie : "fallback per-layer" vs extraction single-pass).
-    "musicfm": [3, 6, 9, 12],
+    "musicfm": [3, 6, 9, 12],   # borne par defaut (fallback per-layer couteux)
 }
 
-sweep_results = {}   # model -> {layer: metrics}
+sweep_results = {}
 for _name in SWEEP_TARGETS:
     try:
         _embs_by_layer, _sw_names, _sw_layers = get_embeddings_all_layers(
@@ -416,15 +370,12 @@ for _name in SWEEP_TARGETS:
     except Exception as _e:
         print(f"[ERREUR sweep] {_name} : {_e}")
     finally:
-        # Ne pas saturer la RAM/VRAM : MusicFM-large + MERT-330M ensemble
-        # sur CPU peuvent etre lourds.
         unload_model(_name)
 
 
 # %% Cellule 10 - Visualisation du sweep (metriques vs layer)
-# Une figure par modele : kNN@1, kNN@5, AUC. Utile pour reperer la couche
-# qui maximise l'une des metriques (le "meilleur layer" est aussi imprime
-# par `sweep_layers_report` ci-dessus).
+# Une figure par modele avec les series disponibles : kNN@1/@5/AUC en mode
+# etiquete, seq_corr/seq_kNN@1/seq_kNN@5 en mode numerique.
 from benchmark_metrics import plot_sweep_layers
 
 if "sweep_results" not in globals() or not sweep_results:
