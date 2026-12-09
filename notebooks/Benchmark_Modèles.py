@@ -24,6 +24,7 @@
 #   4. Selection du modele a explorer visuellement.
 #   5. Diagnostics (cellule 8, sans recalcul).
 #   6. Sweep de layer sur mert_95m / mert_330m / musicfm (cellules 9-10).
+#   7. Blanchiment PCA / ZCA (cellule 6-B, sans recalcul).
 #
 # RAPPEL : les modules .py (`model_zoo`, `data_prep`, `benchmark_metrics`,
 # `clap_diagnostics`) s'executent a l'import. Si un modele est signale
@@ -237,6 +238,30 @@ elif _modes == {"genre"}:
 else:
     print("\nNote : modes mixtes dans `results` "
           "(certains modeles sans labels, d'autres avec).")
+
+
+# %% Cellule 6-B - Blanchiment PCA / ZCA (aucun recalcul d'embeddings)
+# Compare QUATRE variantes des MEMES embeddings : brut, centre+L2,
+# PCA-whitening (+L2), ZCA-whitening (+L2). Aucun WAV n'est relu, aucun
+# forward n'est refait : on ne touche qu'aux tableaux `r["embeddings"]`.
+#
+# Metriques recalculees (mode auto par playlist) :
+#   - etiquetee    : kNN@1, kNN@5, AUC
+#   - non etiquetee: seq_corr, seq_kNN@1, seq_kNN@5, seq_auc
+#     (seq_auc = AUC "paires proches vs eloignees" a |i-j| <= WHITENING_W)
+from benchmark_metrics import whitening_report
+
+# PCA : None => min(n_tracks - 1, dim, 128). Un plafond est utile pour eviter
+# d'amplifier le bruit d'estimation (Party house : 382 x 512).
+WHITENING_N_COMPONENTS = None
+WHITENING_W = 5   # tolerance |i-j| <= w pour seq_knn et seq_auc
+
+whitening_results = {}
+for name in results:
+    r = results[name]
+    whitening_results[name] = whitening_report(
+        name, r["embeddings"], r["names"],
+        n_components=WHITENING_N_COMPONENTS, w=WHITENING_W)
 
 
 # %% Cellule 7 - Exploration visuelle (brut ou centre selon USE_CENTERED_SIM)

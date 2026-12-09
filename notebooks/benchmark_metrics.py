@@ -8,6 +8,8 @@
 #   - Cellule B : heatmap cosinus + radial plot top-k (cellule 14).
 #   - Cellule C : sweep de layer (metriques par couche a partir d'embeddings
 #     multi-layers produits par `model_zoo.get_embeddings_all_layers`).
+#   - Cellule D : blanchiment PCA / ZCA avec recalcul des memes metriques
+#     (genre OU sequentiel) pour diagnostiquer l'anisotropie des embeddings.
 #
 # **Deux types de playlists supportes, sans configuration :**
 #
@@ -278,6 +280,182 @@ def geometry_report(model_name, names, sim):
         print(f"  {g:15s}{row}")
 
     return {"knn@1": k1, "knn@5": k5, "auc": auc}
+
+
+# %% Cellule 4-B - Blanchiment PCA / ZCA + metriques associees
+# Ces utilitaires ne dependent d'aucun modele et s'appliquent aux embeddings
+# deja en memoire. Ils servent a diagnostiquer l'anisotropie (cas typique :
+# Party house ou la cosine est quasi-plate). Les deux blanchiments renvoient
+# des lignes L2-normalisees pour rester compatibles avec `compute_sim`.
+def _l2_normalize_rows(x, dtype=np.float32):
+    """Normalisation L2 ligne par ligne, robuste aux lignes nulles."""
+    x = np.asarray(x, dtype=np.float64)
+    norms = np.linalg.norm(x, axis=1, keepdims=True)
+    norms[norms == 0] = 1.0
+    return (x / norms).astype(dtype)
+
+
+def whiten_pca(embeddings, n_components=None, eps=1e-8):
+    """PCA whitening (+ renormalisation L2).
+
+    - Centrage, SVD, projection sur les `n_components` premieres directions.
+    - Chaque composante est divisee par l'ecart-type (racine de la variance
+      de la composante) => variance unitaire.
+    - `n_components=None` : `min(n_samples - 1, n_features, 128)`.
+      Un plafond est impose car blanchir toutes les dimensions amplifie le
+      bruit d'estimation quand `n_samples` est petit (Party house : 382).
+    - `eps` protege les variances nulles.
+    """
+    x = np.asarray(embeddings, dtype=np.float64)
+    x = x - x.mean(axis=0, keepdims=True)
+    n, d = x.shape
+    if n < 2 or d < 1:
+        return _l2_normalize_rows(x)
+
+    u, s, vt = np.linalg.svd(x, full_matrices=False)
+    if n_components is None:
+        n_components = min(n - 1, d, 128)
+    k = int(max(1, min(n_components, vt.shape[0], d)))
+
+    z = x @ vt[:k].T                              # (n, k)
+    var = (s[:k] ** 2) / float(max(1, n - 1))     # eigenvalues de la cov
+    z = z / np.sqrt(np.maximum(var, eps))         # variance unitaire
+    return _l2_normalize_rows(z)
+
+
+def whiten_zca(embeddings, eps=1e-8):
+    """ZCA whitening (+ renormalisation L2).
+
+    Blanchiment dans l'espace original : `x_centred @ V diag(1/sqrt(lambda))
+    V^T`, ou `lambda`/`V` sont les valeurs/vecteurs propres de la covariance.
+    `lambda` est plancher a `eps` : les directions quasi-nulles (cas `n < d`,
+    typique Party house : 382 x 512) ne sont pas amplifiees a l'infini.
+    """
+    x = np.asarray(embeddings, dtype=np.float64)
+    x = x - x.mean(axis=0, keepdims=True)
+    n, d = x.shape
+    if n < 2 or d < 1:
+        return _l2_normalize_rows(x)
+
+    cov = (x.T @ x) / float(max(1, n - 1))
+    eigval, eigvec = np.linalg.eigh(cov)          # eigval croissants
+    eigval = np.maximum(eigval, eps)
+    # W = V diag(1/sqrt(lambda)) V^T  (V orthonormee -> W symetrique)
+    w = (eigvec / np.sqrt(eigval)) @ eigvec.T
+    z = x @ w
+    return _l2_normalize_rows(z)
+
+
+def sequential_auc(names, sim, w=5):
+    """AUC "paires proches vs paires eloignees" sur l'ordre numerique.
+
+    Positif  = `|i-j| <= w` dans l'ordre naturel (`sorted_index(by='name')`).
+    Negatif  = tout le reste. AUC 1.0 = les voisins numeriques sont bien plus
+    similaires que le hasard, 0.5 = non informatif.
+    """
+    names = [str(n) for n in names]
+    n = len(names)
+    if n < 3:
+        return float("nan")
+    perm = sorted_index(names, by="name")
+    sim_ord = np.asarray(sim)[np.ix_(perm, perm)]
+    iu = np.triu_indices(n, k=1)
+    d = np.abs(iu[0] - iu[1])
+    pos = d <= w
+    n_pos = int(pos.sum())
+    n_neg = int((~pos).sum())
+    if n_pos == 0 or n_neg == 0:
+        return float("nan")
+    s = sim_ord[iu]
+    ranks = rankdata(s)
+    r_pos = float(ranks[pos].sum())
+    return (r_pos - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg)
+
+
+def _fmt_metric(x, width=10, prec=3):
+    """Format aligne, `--` pour NaN / non-numerique."""
+    try:
+        xv = float(x)
+    except (TypeError, ValueError):
+        return f"{'--':>{width}s}"
+    if xv != xv:  # NaN
+        return f"{'--':>{width}s}"
+    return f"{xv:>{width}.{prec}f}"
+
+
+def whitening_report(model_name, embeddings, names,
+                     n_components=None, w=5, verbose=True):
+    """Compare 4 variantes des MEMES embeddings et recalcule les metriques.
+
+    Variantes :
+      - "raw"      : embeddings tels quels (supposes deja L2-normalises)
+      - "centered" : `center_l2` (retrait moyenne + renorm L2)
+      - "pca"      : `whiten_pca` (+L2)
+      - "zca"      : `whiten_zca` (+L2)
+
+    Metriques (mode auto par playlist) :
+      - etiquetee     : {knn@1, knn@5, auc}
+      - non etiquetee : {seq_corr, seq_knn@1, seq_knn@5, seq_auc}
+
+    Retourne `{variant: {metric: value}}`.
+    """
+    names = [str(n) for n in names]
+    use_genre = has_genre_labels(names)
+    labels = _genre_labels(names) if use_genre else None
+
+    variants = {
+        "raw": np.asarray(embeddings, dtype=np.float32),
+        "centered": center_l2(embeddings),
+        "pca": whiten_pca(embeddings, n_components=n_components),
+        "zca": whiten_zca(embeddings),
+    }
+
+    out = {}
+    for tag, emb in variants.items():
+        sim = compute_sim(emb)
+        if use_genre:
+            out[tag] = {
+                "knn@1": knn_same_genre(labels, sim, 1),
+                "knn@5": knn_same_genre(labels, sim, 5),
+                "auc": auc_same_genre(labels, sim),
+            }
+        else:
+            rep = sequential_report(names, sim, w=w, verbose=False)
+            out[tag] = {
+                "seq_corr": rep["seq_corr"],
+                "seq_knn@1": rep["seq_knn@1"],
+                "seq_knn@5": rep["seq_knn@5"],
+                "seq_auc": sequential_auc(names, sim, w=w),
+            }
+
+    if verbose:
+        mode = "genre" if use_genre else "sequentiel"
+        print(f"\n=== Whitening - {model_name} ({mode}, w={w}) ===")
+        keys = list(next(iter(out.values())).keys())
+
+        print(f"{'variant':>10s} " + " ".join(f"{k:>10s}" for k in keys))
+        for tag in ("raw", "centered", "pca", "zca"):
+            row = " ".join(_fmt_metric(out[tag][k]) for k in keys)
+            print(f"{tag:>10s} {row}")
+
+        print("\nDelta vs raw :")
+        print(f"{'variant':>10s} "
+              + " ".join(f"{'d_' + k:>10s}" for k in keys))
+        for tag in ("centered", "pca", "zca"):
+            row = []
+            for k in keys:
+                try:
+                    d = float(out[tag][k]) - float(out["raw"][k])
+                except (TypeError, ValueError):
+                    d = float("nan")
+                row.append(_fmt_metric(d))
+            print(f"{tag:>10s} " + " ".join(row))
+
+        if not use_genre:
+            print(f"\nNote : seq_auc = AUC 'paires |i-j| <= {w}' "
+                  "vs le reste (1.0 = parfait, 0.5 = hasard).")
+
+    return out
 
 
 # %% Cellule 5 - Heatmap globale (tri auto : genre OU ordre numerique)
