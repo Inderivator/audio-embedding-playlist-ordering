@@ -60,8 +60,8 @@ FREE_MODEL_AFTER_EMBED = True       # libere la RAM/VRAM apres chaque modele
 
 # Centrage + renorm L2 : calcule EN PLUS, jamais a la place. Le cache disque
 # reste brut => pas d'invalidation. Ce toggle choisit la version utilisee par
-# la cellule 7, les diagnostics niveau 1 (cellule 8) et le sweep (9-10) ;
-# la cellule 6 affiche TOUJOURS les deux.
+# la cellule 7, les diagnostics niveau 1 (cellule 8), le sweep (9-10) ET la
+# cellule 6-C (post-processing) ; la cellule 6 affiche TOUJOURS les deux.
 USE_CENTERED_SIM = False
 
 # Variante de representation utilisee par les cellules 7 et 7-B (heatmap,
@@ -286,7 +286,7 @@ for name in results:
 # recombine les vecteurs existants).
 #
 # Pipelines testees (pour chaque modele de `results`) :
-#   baseline (centered)        : sim centree+L2, reference
+#   baseline                   : sim d'entree (cf. PP_BASE_VARIANT)
 #   2a  local scaling          : noyau gaussien a largeur locale
 #   2a+2b  LS + diffusion      : 2a en prefixe, puis diffusion sur kNN
 #   2c  k-reciprocal           : re-ranking k-reciprocal
@@ -294,8 +294,15 @@ for name in results:
 #   2c+2b  KR + diffusion      : re-rank puis diffusion
 #   2b+2c  diffusion + KR      : diffusion puis re-rank
 #
-# Le baseline est `sim_centered` (meilleure sim connue d'apres les
-# comparatifs precedents). La cellule affiche pour chaque pipeline :
+# La representation du baseline suit `PP_BASE_VARIANT` (defaut = suit
+# `USE_CENTERED_SIM`, donc "centered" si la config n'a pas ete touchee).
+# `/!\` TOUS les pipelines et le baseline basculent ENSEMBLE : on ne peut pas
+# obtenir un tableau coherent en melangeant brut et centre. Pour comparer
+# l'effet du post-processing sur les sims brutes SANS centrage, mettre
+# `PP_BASE_VARIANT = "raw"` (et laisser `PP_AQE_CENTER = None` pour que
+# alpha-QE suive).
+#
+# La cellule affiche pour chaque pipeline :
 #   - les metriques du mode (sequentiel pour Party house, genre sinon)
 #   - le delta par rapport au baseline
 from benchmark_metrics import compute_sim, center_l2, geometry_report
@@ -312,33 +319,70 @@ PP_KR_K2       = 6        # 2c : query expansion interne
 PP_KR_LAMBDA   = 0.3      # 2c : poids de la distance d'origine
 PP_AQE_K       = 3        # 2d : taille du voisinage d'expansion
 PP_AQE_ALPHA   = 3.0      # 2d : exposant
-PP_AQE_CENTER  = True     # 2d : centrer+L2 les embeddings avant expansion
+
+# Representation des sims d'entree des pipelines ET du baseline :
+#   None       : suit `USE_CENTERED_SIM` (cellule 2) -> coherent avec 7/8/9-10
+#   "raw"      : sim brute
+#   "centered" : sim centree + L2
+PP_BASE_VARIANT = None
+
+# alpha-QE recombine des EMBEDDINGS (pas la sim) : son eventuel centrage
+# interne est lie au choix ci-dessus. Semantique :
+#   None       : suit PP_BASE_VARIANT (centre en mode "centered", sinon brut)
+#   True       : force centrage + L2 avant expansion
+#   False      : force non-centrage
+PP_AQE_CENTER = None
+
+# ---- Resolution de la variante ----
+_use_centered_pp = globals().get("USE_CENTERED_SIM", True)
+if PP_BASE_VARIANT is None:
+    _pp_variant = "centered" if _use_centered_pp else "raw"
+else:
+    _pp_variant = str(PP_BASE_VARIANT).lower()
+if _pp_variant not in ("raw", "centered"):
+    raise ValueError(
+        f"PP_BASE_VARIANT invalide : {PP_BASE_VARIANT!r} "
+        "(attendu : None, 'raw' ou 'centered')")
+
+if PP_AQE_CENTER is None:
+    _pp_aqe_center = (_pp_variant == "centered")
+else:
+    _pp_aqe_center = bool(PP_AQE_CENTER)
+
+_sim_key_pp = "sim_centered" if _pp_variant == "centered" else "sim"
+print(f"post-processing sur : {_pp_variant} (clef sim = '{_sim_key_pp}')")
+print(f"alpha-QE centrage    : {_pp_aqe_center}")
+
+
+def _base_sim(r):
+    """Sim d'entree des pipelines (brute ou centree selon PP_BASE_VARIANT)."""
+    return r[_sim_key_pp]
 
 
 # ---- Definitions des pipelines ----
 # Chaque pipeline prend un item de `results` et renvoie une sim (n, n).
 def _pp_base(r):
-    return r["sim_centered"]
+    return _base_sim(r)
 
 
 def _pp_ls(r):
-    return local_scaling(r["sim_centered"], k=PP_LS_K)
+    return local_scaling(_base_sim(r), k=PP_LS_K)
 
 
 def _pp_ls_diff(r):
-    W = local_scaling(r["sim_centered"], k=PP_LS_K)
+    W = local_scaling(_base_sim(r), k=PP_LS_K)
     return diffusion(W, k=PP_DIFF_K, alpha=PP_DIFF_ALPHA)
 
 
 def _pp_kr(r):
     return k_reciprocal_rerank(
-        r["sim_centered"],
+        _base_sim(r),
         k1=PP_KR_K1, k2=PP_KR_K2, lambda_value=PP_KR_LAMBDA)
 
 
 def _pp_aqe(r):
     E = r["embeddings"]
-    if PP_AQE_CENTER:
+    if _pp_aqe_center:
         E = center_l2(E)
     E = alpha_qe(E, k=PP_AQE_K, alpha=PP_AQE_ALPHA)
     return compute_sim(E)
@@ -346,14 +390,14 @@ def _pp_aqe(r):
 
 def _pp_kr_diff(r):
     W = k_reciprocal_rerank(
-        r["sim_centered"],
+        _base_sim(r),
         k1=PP_KR_K1, k2=PP_KR_K2, lambda_value=PP_KR_LAMBDA)
     W = local_scaling(W, k=PP_LS_K)
     return diffusion(W, k=PP_DIFF_K, alpha=PP_DIFF_ALPHA)
 
 
 def _pp_diff_kr(r):
-    W = local_scaling(r["sim_centered"], k=PP_LS_K)
+    W = local_scaling(_base_sim(r), k=PP_LS_K)
     W = diffusion(W, k=PP_DIFF_K, alpha=PP_DIFF_ALPHA)
     return k_reciprocal_rerank(
         W, k1=PP_KR_K1, k2=PP_KR_K2, lambda_value=PP_KR_LAMBDA)
@@ -368,6 +412,9 @@ _PIPELINES = {
     "2c+2b  KR + diffusion": _pp_kr_diff,
     "2b+2c  diffusion + KR": _pp_diff_kr,
 }
+# Le label "baseline (centered)" est conserve pour ne pas casser les
+# scripts externes qui referencent cette cle ; le contenu reflete en
+# realite la variante courante (`_pp_variant`).
 
 
 # ---- Evaluation ----
@@ -427,7 +474,8 @@ for _name in results:
               f"(toutes les pipelines ont echoue).")
         continue
 
-    print(f"\n=== {_name} ({_mode}) - post-processing ===")
+    print(f"\n=== {_name} ({_mode}) - post-processing "
+          f"[baseline={_pp_variant}] ===")
     _head = "".join(f"{h:>10s}" for _, h in _cols)
     print(f"{'pipeline':26s}{_head}")
 
@@ -457,8 +505,9 @@ for _name in results:
                     _row += _pp_fmt(None)
             print(f"{'  d ' + _label:26s}{_row}")
 
-print("\nNote : le baseline est `sim_centered` (centrage + L2). Les "
-      "pipelines s'empilent comme suit :")
+print(f"\nNote : le baseline est la sim '{_pp_variant}' "
+      "(cf. PP_BASE_VARIANT ; defaut = suit USE_CENTERED_SIM).")
+print("Les pipelines s'empilent comme suit :")
 print("  2a -> 2b : local scaling puis diffusion.")
 print("  2c, 2d   : pris seuls.")
 print("  2c+2b    : k-reciprocal, puis re-local-scaling, puis diffusion.")
