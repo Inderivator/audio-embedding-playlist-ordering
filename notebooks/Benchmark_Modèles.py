@@ -58,7 +58,7 @@ FREE_MODEL_AFTER_EMBED = True       # libere la RAM/VRAM apres chaque modele
 # reste brut => pas d'invalidation. Ce toggle choisit la version utilisee par
 # la cellule 7, les diagnostics niveau 1 (cellule 8) et le sweep (9-10) ;
 # la cellule 6 affiche TOUJOURS les deux.
-USE_CENTERED_SIM = True
+USE_CENTERED_SIM = False
 
 
 # %% Cellule 3 - Verification du registre de modeles
