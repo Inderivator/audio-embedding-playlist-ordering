@@ -458,6 +458,35 @@ def whitening_report(model_name, embeddings, names,
     return out
 
 
+def get_sim_variant(embeddings, variant="raw", n_components=None):
+    """Matrice de similarite cosinus pour une variante de representation.
+
+    Dispatcher utilise par les cellules 7 et 7-B du point d'entree
+    (`Benchmark_Modeles.py`) pour basculer l'exploration visuelle et le
+    top des paires sur une autre representation des MEMES embeddings.
+
+    Variantes :
+      - "raw"      : embeddings tels quels (supposes deja L2-normalises)
+      - "centered" : `center_l2` (retrait moyenne + renorm L2)
+      - "pca"      : `whiten_pca` (+L2), `n_components` transmis
+      - "zca"      : `whiten_zca` (+L2)
+    """
+    v = str(variant).lower()
+    if v == "raw":
+        emb = embeddings
+    elif v == "centered":
+        emb = center_l2(embeddings)
+    elif v == "pca":
+        emb = whiten_pca(embeddings, n_components=n_components)
+    elif v == "zca":
+        emb = whiten_zca(embeddings)
+    else:
+        raise ValueError(
+            f"variante inconnue {variant!r} "
+            "(attendu : 'raw', 'centered', 'pca' ou 'zca')")
+    return compute_sim(emb)
+
+
 # %% Cellule 5 - Heatmap globale (tri auto : genre OU ordre numerique)
 def _build_heatmap_figure(names, sim, title=None):
     """Construit la heatmap et retourne le `go.Figure` (sans l'afficher)."""

@@ -61,6 +61,18 @@ FREE_MODEL_AFTER_EMBED = True       # libere la RAM/VRAM apres chaque modele
 # la cellule 6 affiche TOUJOURS les deux.
 USE_CENTERED_SIM = False
 
+# Variante de representation utilisee par les cellules 7 et 7-B (heatmap,
+# top-k voisins, top des paires). Priorite sur `USE_CENTERED_SIM` si non-None.
+# Aucune invalidation de cache : recalcul a la volee dans la cellule 7.
+#   None       : suit `USE_CENTERED_SIM` (brut ou centre+L2)
+#   "raw"      : embeddings bruts
+#   "centered" : centre + L2
+#   "pca"      : PCA whitening (+L2), cf. WHITENING_N_COMPONENTS (cellule 6-B)
+#   "zca"      : ZCA whitening (+L2)
+# NB : les cellules 8 et 9 continuent d'utiliser `USE_CENTERED_SIM` (brut
+# vs centre uniquement), `SIM_VARIANT` ne les impacte pas.
+SIM_VARIANT = None
+
 
 # %% Cellule 3 - Verification du registre de modeles
 import model_zoo
@@ -264,38 +276,88 @@ for name in results:
         n_components=WHITENING_N_COMPONENTS, w=WHITENING_W)
 
 
-# %% Cellule 7 - Exploration visuelle (brut ou centre selon USE_CENTERED_SIM)
+# %% Cellule 7 - Exploration visuelle (variante brute / centree / pca / zca)
 # Un SEUL arbre de widgets stable (modele + reference + k), sans recreer de
 # widgets ni imbriquer d'Output. La heatmap s'adapte automatiquement :
 # tri par genre si labels presents, sinon tri numerique naturel.
+#
+# Representation lue depuis `SIM_VARIANT` (cellule 2) avec fallback
+# `USE_CENTERED_SIM` :
+#   None               -> suit `USE_CENTERED_SIM`
+#   "raw"              -> brut
+#   "centered"         -> centre + L2
+#   "pca"              -> PCA whitening (+L2), n_components = WHITENING_N_COMPONENTS
+#   "zca"              -> ZCA whitening (+L2)
+# Les sims sont calculees UNE FOIS ici et memorisees dans `_sim_by_model`,
+# que la cellule 7-B reutilise si elle tourne apres.
 from IPython.display import display
-from benchmark_metrics import build_explorer
+from benchmark_metrics import build_explorer, get_sim_variant
 
-_sim_key = "sim_centered" if globals().get("USE_CENTERED_SIM", True) else "sim"
-print(f"exploration sur : {_sim_key}")
+_use_centered = globals().get("USE_CENTERED_SIM", True)
+_variant = globals().get("SIM_VARIANT")
+if _variant is None:
+    _variant = "centered" if _use_centered else "raw"
+_variant = str(_variant).lower()
+if _variant not in ("raw", "centered", "pca", "zca"):
+    raise ValueError(
+        f"SIM_VARIANT invalide : {_variant!r} "
+        "(attendu : None, 'raw', 'centered', 'pca' ou 'zca')")
+
+print(f"exploration sur : {_variant}")
+
+_n_components_sim = globals().get("WHITENING_N_COMPONENTS", None)
+_sim_by_model = {
+    n: get_sim_variant(
+        r["embeddings"], _variant, n_components=_n_components_sim)
+    for n, r in results.items()
+}
+
 _explore_results = {
-    n: {**r, "sim": r[_sim_key]} for n, r in results.items()
+    n: {**r, "sim": _sim_by_model[n]} for n, r in results.items()
 }
 display(build_explorer(_explore_results))
 
 
 # %% Cellule 7-B - Top des paires les plus similaires (par modele)
-# Affiche les `TOPK_PAIRS` paires d'indices les plus proches selon la sim
-# retenue (USE_CENTERED_SIM). Utile pour diagnostiquer sans recalcul :
+# Affiche les `TOPK_PAIRS` paires d'indices les plus proches selon la
+# representation retenue (SIM_VARIANT / USE_CENTERED_SIM). Sert a comparer
+# visuellement "quelles paires sont jugees les plus proches" entre les
+# variantes (brut / centre / pca / zca).
 #   - mode sequentiel : les top paires ont-elles un |i-j| petit ?
 #                        (si oui => le modele capte bien l'ordre manuel)
 #   - mode genre      : les top paires partagent-elles le meme genre ?
 #                        + precision@K affichee en bas.
-# Ne recalcule RIEN : lit uniquement `results` deja en memoire (cellule 5).
+# Reutilise `_sim_by_model` de la cellule 7 si disponible, sinon recalcule.
 import re
+
+from benchmark_metrics import get_sim_variant
 
 TOPK_PAIRS = 25       # paires affichees par modele
 TOPK_MODEL = None     # None = tous les modeles ; sinon nom exact d'un modele
 TOPK_MIN_GAP = 0      # sequentiel : ignore |i-j| <= TOPK_MIN_GAP
 TOPK_PLOT = True      # ajoute un barplot horizontal par modele
 
-_sim_key_top = "sim_centered" if globals().get("USE_CENTERED_SIM", True) else "sim"
-print(f"top paires sur : {_sim_key_top}")
+_use_centered_top = globals().get("USE_CENTERED_SIM", True)
+_variant_top = globals().get("SIM_VARIANT")
+if _variant_top is None:
+    _variant_top = "centered" if _use_centered_top else "raw"
+_variant_top = str(_variant_top).lower()
+if _variant_top not in ("raw", "centered", "pca", "zca"):
+    raise ValueError(
+        f"SIM_VARIANT invalide : {_variant_top!r} "
+        "(attendu : None, 'raw', 'centered', 'pca' ou 'zca')")
+
+try:
+    _sim_by_model_top = _sim_by_model   # calcule en cellule 7
+    print(f"top paires sur : {_variant_top} (sims reutilisees de la cellule 7)")
+except NameError:
+    _n_components_top = globals().get("WHITENING_N_COMPONENTS", None)
+    _sim_by_model_top = {
+        n: get_sim_variant(
+            r["embeddings"], _variant_top, n_components=_n_components_top)
+        for n, r in results.items()
+    }
+    print(f"top paires sur : {_variant_top} (sims recalculees)")
 
 
 def _nat_index(name):
@@ -342,7 +404,7 @@ for _name in _models_to_show:
         continue
     _r = results[_name]
     _names = _r["names"]
-    _sim = _r[_sim_key_top]
+    _sim = _sim_by_model_top[_name]
     _mode = _detect_mode_top(_names)
     _pairs = _top_pairs(_sim, _names, TOPK_PAIRS, TOPK_MIN_GAP)
 
@@ -385,7 +447,7 @@ for _name in _models_to_show:
                      color="#4c72b0", alpha=0.85)
             _ax.set_yticks(range(len(_vals)))
             _ax.set_yticklabels(_labels, fontsize=7)
-            _ax.set_xlabel(f"similarite ({_sim_key_top})")
+            _ax.set_xlabel(f"similarite ({_variant_top})")
             _ax.set_title(
                 f"{_name} - top {len(_vals)} paires similaires")
             _ax.grid(axis="x", alpha=0.3)
