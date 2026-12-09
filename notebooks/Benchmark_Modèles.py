@@ -25,10 +25,13 @@
 #   5. Diagnostics (cellule 8, sans recalcul).
 #   6. Sweep de layer sur mert_95m / mert_330m / musicfm (cellules 9-10).
 #   7. Blanchiment PCA / ZCA (cellule 6-B, sans recalcul).
+#   8. Post-processing similarite : local scaling / diffusion / k-reciprocal
+#      / alpha-QE (cellule 6-C, sans re-forward).
 #
 # RAPPEL : les modules .py (`model_zoo`, `data_prep`, `benchmark_metrics`,
-# `clap_diagnostics`) s'executent a l'import. Si un modele est signale
-# "inconnu" alors qu'il est dans `MODELS_TO_TEST`, redemarrer le kernel.
+# `clap_diagnostics`, `graph_postprocess`) s'executent a l'import. Si un
+# modele est signale "inconnu" alors qu'il est dans `MODELS_TO_TEST`,
+# redemarrer le kernel.
 
 # %% Cellule 1 - Bootstrap des imports
 # Permet d'importer data_prep/model_zoo/benchmark_metrics/clap_diagnostics
@@ -274,6 +277,193 @@ for name in results:
     whitening_results[name] = whitening_report(
         name, r["embeddings"], r["names"],
         n_components=WHITENING_N_COMPONENTS, w=WHITENING_W)
+
+
+# %% Cellule 6-C - Post-processing similarite (local scaling / diffusion /
+# k-reciprocal / alpha-QE)
+# Evalue l'impact de quatre familles de post-processing sur les embeddings
+# deja calcules. Aucun WAV relu, aucun forward refait (sauf alpha-QE qui
+# recombine les vecteurs existants).
+#
+# Pipelines testees (pour chaque modele de `results`) :
+#   baseline (centered)        : sim centree+L2, reference
+#   2a  local scaling          : noyau gaussien a largeur locale
+#   2a+2b  LS + diffusion      : 2a en prefixe, puis diffusion sur kNN
+#   2c  k-reciprocal           : re-ranking k-reciprocal
+#   2d  alpha-QE               : query expansion sur les embeddings
+#   2c+2b  KR + diffusion      : re-rank puis diffusion
+#   2b+2c  diffusion + KR      : diffusion puis re-rank
+#
+# Le baseline est `sim_centered` (meilleure sim connue d'apres les
+# comparatifs precedents). La cellule affiche pour chaque pipeline :
+#   - les metriques du mode (sequentiel pour Party house, genre sinon)
+#   - le delta par rapport au baseline
+from benchmark_metrics import compute_sim, center_l2, geometry_report
+from graph_postprocess import (
+    local_scaling, diffusion, k_reciprocal_rerank, alpha_qe,
+)
+
+# ---- Parametres des methodes (a ajuster si besoin) ----
+PP_LS_K        = 7        # 2a : voisinage local
+PP_DIFF_K      = 10       # 2b : voisinage du graphe kNN
+PP_DIFF_ALPHA  = 0.9      # 2b : coefficient de diffusion (0.9 = fort)
+PP_KR_K1       = 20       # 2c : taille k-reciprocal
+PP_KR_K2       = 6        # 2c : query expansion interne
+PP_KR_LAMBDA   = 0.3      # 2c : poids de la distance d'origine
+PP_AQE_K       = 3        # 2d : taille du voisinage d'expansion
+PP_AQE_ALPHA   = 3.0      # 2d : exposant
+PP_AQE_CENTER  = True     # 2d : centrer+L2 les embeddings avant expansion
+
+
+# ---- Definitions des pipelines ----
+# Chaque pipeline prend un item de `results` et renvoie une sim (n, n).
+def _pp_base(r):
+    return r["sim_centered"]
+
+
+def _pp_ls(r):
+    return local_scaling(r["sim_centered"], k=PP_LS_K)
+
+
+def _pp_ls_diff(r):
+    W = local_scaling(r["sim_centered"], k=PP_LS_K)
+    return diffusion(W, k=PP_DIFF_K, alpha=PP_DIFF_ALPHA)
+
+
+def _pp_kr(r):
+    return k_reciprocal_rerank(
+        r["sim_centered"],
+        k1=PP_KR_K1, k2=PP_KR_K2, lambda_value=PP_KR_LAMBDA)
+
+
+def _pp_aqe(r):
+    E = r["embeddings"]
+    if PP_AQE_CENTER:
+        E = center_l2(E)
+    E = alpha_qe(E, k=PP_AQE_K, alpha=PP_AQE_ALPHA)
+    return compute_sim(E)
+
+
+def _pp_kr_diff(r):
+    W = k_reciprocal_rerank(
+        r["sim_centered"],
+        k1=PP_KR_K1, k2=PP_KR_K2, lambda_value=PP_KR_LAMBDA)
+    W = local_scaling(W, k=PP_LS_K)
+    return diffusion(W, k=PP_DIFF_K, alpha=PP_DIFF_ALPHA)
+
+
+def _pp_diff_kr(r):
+    W = local_scaling(r["sim_centered"], k=PP_LS_K)
+    W = diffusion(W, k=PP_DIFF_K, alpha=PP_DIFF_ALPHA)
+    return k_reciprocal_rerank(
+        W, k1=PP_KR_K1, k2=PP_KR_K2, lambda_value=PP_KR_LAMBDA)
+
+
+_PIPELINES = {
+    "baseline (centered)":   _pp_base,
+    "2a   local scaling":    _pp_ls,
+    "2a+2b  LS + diffusion": _pp_ls_diff,
+    "2c   k-reciprocal":     _pp_kr,
+    "2d   alpha-QE":         _pp_aqe,
+    "2c+2b  KR + diffusion": _pp_kr_diff,
+    "2b+2c  diffusion + KR": _pp_diff_kr,
+}
+
+
+# ---- Evaluation ----
+pp_reports = {}   # model -> pipeline_label -> dict de metriques (ou None)
+for _name, _r in results.items():
+    pp_reports[_name] = {}
+    for _label, _fn in _PIPELINES.items():
+        try:
+            _sim = _fn(_r)
+        except Exception as _e:
+            print(f"[{_name} / {_label}] echec : {_e!r}")
+            pp_reports[_name][_label] = None
+            continue
+        pp_reports[_name][_label] = geometry_report(
+            f"{_name} / {_label}", _r["names"], _sim)
+
+
+# ---- Affichage ----
+def _pp_mode_of(rep):
+    if rep is None:
+        return "n/a"
+    return "sequentiel" if "seq_corr" in rep else "genre"
+
+
+def _pp_columns_for(mode):
+    if mode == "sequentiel":
+        return [("seq_corr", "seq_corr"),
+                ("seq_knn@1", "seq_kNN@1"),
+                ("seq_knn@5", "seq_kNN@5")]
+    if mode == "genre":
+        return [("knn@1", "kNN@1"),
+                ("knn@5", "kNN@5"),
+                ("auc", "AUC")]
+    return []
+
+
+def _pp_fmt(x, width=10, prec=3):
+    try:
+        xv = float(x)
+    except (TypeError, ValueError):
+        return f"{'--':>{width}s}"
+    if xv != xv:
+        return f"{'--':>{width}s}"
+    return f"{xv:>{width}.{prec}f}"
+
+
+for _name in results:
+    # On determine le mode a partir de la premiere pipeline non-None.
+    _mode = "n/a"
+    for _label in _PIPELINES:
+        if pp_reports[_name][_label] is not None:
+            _mode = _pp_mode_of(pp_reports[_name][_label])
+            break
+    _cols = _pp_columns_for(_mode)
+    if not _cols:
+        print(f"\n=== {_name} : aucune metrique exploitable "
+              f"(toutes les pipelines ont echoue).")
+        continue
+
+    print(f"\n=== {_name} ({_mode}) - post-processing ===")
+    _head = "".join(f"{h:>10s}" for _, h in _cols)
+    print(f"{'pipeline':26s}{_head}")
+
+    _base = pp_reports[_name].get("baseline (centered)")
+    for _label in _PIPELINES:
+        _rep = pp_reports[_name][_label]
+        _row = "".join(
+            _pp_fmt(None if _rep is None else _rep.get(k)) for k, _ in _cols)
+        print(f"{_label:26s}{_row}")
+
+    if _base is not None:
+        print(f"{'  --- delta / baseline ---':26s}")
+        for _label in _PIPELINES:
+            if _label == "baseline (centered)":
+                continue
+            _rep = pp_reports[_name][_label]
+            _row = ""
+            for k, _ in _cols:
+                if _rep is None:
+                    _row += _pp_fmt(None)
+                    continue
+                try:
+                    _a = float(_rep.get(k, float("nan")))
+                    _b = float(_base.get(k, float("nan")))
+                    _row += _pp_fmt(_a - _b)
+                except (TypeError, ValueError):
+                    _row += _pp_fmt(None)
+            print(f"{'  d ' + _label:26s}{_row}")
+
+print("\nNote : le baseline est `sim_centered` (centrage + L2). Les "
+      "pipelines s'empilent comme suit :")
+print("  2a -> 2b : local scaling puis diffusion.")
+print("  2c, 2d   : pris seuls.")
+print("  2c+2b    : k-reciprocal, puis re-local-scaling, puis diffusion.")
+print("  2b+2c    : local scaling, diffusion, puis k-reciprocal.")
+print("Les hyperparametres sont en haut de la cellule (PP_*).")
 
 
 # %% Cellule 7 - Exploration visuelle (variante brute / centree / pca / zca)
