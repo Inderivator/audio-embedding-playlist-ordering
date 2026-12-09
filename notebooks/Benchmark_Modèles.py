@@ -23,7 +23,7 @@
 #   3. Rapport de geometrie par modele + tableau comparatif (mode auto).
 #   4. Selection du modele a explorer visuellement.
 #   5. Diagnostics (cellule 8, sans recalcul).
-#   6. Sweep de layer sur mert_95m / mert_330m / musicfm / clap (cellules 9-10).
+#   6. Sweep de layer sur mert_95m / mert_330m / musicfm (cellules 9-10).
 #   7. Blanchiment PCA / ZCA (cellule 6-B, sans recalcul).
 #
 # RAPPEL : les modules .py (`model_zoo`, `data_prep`, `benchmark_metrics`,
@@ -546,17 +546,19 @@ print("\n[info] etapes 1 & 2 (ablation / probe) desactivees par defaut.")
 print("       Decommenter ci-dessus pour les activer (playlist etiquetee).")
 
 
-# %% Cellule 9 - Sweep de layer (mert_95m / mert_330m / musicfm / clap)
+# %% Cellule 9 - Sweep de layer (mert_95m / mert_330m / musicfm)
 # Objectif : evaluer chaque couche cachee SANS repayer le forward pour
 # chaque layer. `get_embeddings_all_layers` fait UN SEUL forward par morceau
 # et en extrait toutes les couches. Le cache multi-layer est INDEPENDANT du
 # `layer` de `embed_cfg`.
 #
-# CLAP (HTSAT, Swin Transformer) : le "layer" correspond aux features apres
-# chaque bloc/stage Swin (le decoupage exact est defini dans `model_zoo`).
-# `None` = toutes les couches disponibles. Si `get_embeddings_all_layers`
-# ne gere pas encore `clap`, la cellule affiche `[ERREUR sweep] clap : ...`
-# sans bloquer les autres modeles -> il faut alors adapter `model_zoo.py`.
+# Modeles supportes : ceux exposes via des `hidden_states` de transformers
+# (mert_95m, mert_330m) ou via `model_zoo._embed_musicfm` (musicfm).
+# CLAP (HTSAT / Swin) n'est VOLONTAIREMENT PAS dans le sweep : ses hidden
+# states sont 4D par stage Swin (granularite faible + dims differentes par
+# stage), ce qui n'est pas exploitable via `audio_projection`. `clap` reste
+# donc evalue en mono-couche (couche par defaut) dans les cellules 5-7.
+# `None` = toutes les couches disponibles.
 from model_zoo import get_embeddings_all_layers, unload_model
 from benchmark_metrics import sweep_layers_report, plot_sweep_layers
 
@@ -564,7 +566,6 @@ SWEEP_TARGETS = {
     "mert_95m": None,
     "mert_330m": None,
     "musicfm": [3, 6, 9, 12],   # borne par defaut (fallback per-layer couteux)
-    "clap": None,               # toutes les couches audio de CLAP
 }
 
 sweep_results = {}
