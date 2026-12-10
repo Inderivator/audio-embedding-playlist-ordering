@@ -27,6 +27,8 @@
 #   7. Blanchiment PCA / ZCA (cellule 6-B, sans recalcul).
 #   8. Post-processing similarite : local scaling / diffusion / k-reciprocal
 #      / alpha-QE (cellule 6-C, sans re-forward).
+#   9. Application du post-processing aux vues interactives (cellules 7/7-B
+#      via `SIM_POSTPROC`).
 #
 # RAPPEL : les modules .py (`model_zoo`, `data_prep`, `benchmark_metrics`,
 # `clap_diagnostics`, `graph_postprocess`) s'executent a l'import. Si un
@@ -75,6 +77,26 @@ USE_CENTERED_SIM = False
 # NB : les cellules 8 et 9 continuent d'utiliser `USE_CENTERED_SIM` (brut
 # vs centre uniquement), `SIM_VARIANT` ne les impacte pas.
 SIM_VARIANT = None
+
+# Post-processing a appliquer dans les cellules 7 et 7-B (UNIQUEMENT).
+# Independance vis-a-vis de `SIM_VARIANT` : la chaine est
+#   embeddings -> representation (SIM_VARIANT) -> sim -> post-processing.
+#   None / "none"      : aucun post-processing (== comportement historique)
+#   "2a"               : local scaling
+#   "2a+2b"            : local scaling puis diffusion
+#   "2c"               : k-reciprocal rerank
+#   "2d"               : alpha-QE (recombine les EMBEDDINGS bruts ; la
+#                        representation pca/zca est IGNOREE par cette voie)
+#   "2c+2b"            : k-reciprocal puis diffusion
+#   "2b+2c"            : local scaling + diffusion, puis k-reciprocal
+#   liste de chaines   : PLUSIEURS pipelines, chacune dans sa propre section
+#                        (ex. ["none", "2a", "2c"]) — utile pour comparer
+#                        visuellement les voisinages cote a cote.
+# Hyperparametres (PP_LS_K, PP_DIFF_ALPHA, PP_KR_*, PP_AQE_*) lus depuis la
+# cellule 6-C si elle a tourne ; sinon valeurs par defaut (= defauts de 6-C).
+# NB : la cellule 6-C utilise `PP_BASE_VARIANT` (independant) pour sa
+# comparaison systematique de toutes les pipelines sur une seule base.
+SIM_POSTPROC = None
 
 
 # %% Cellule 3 - Verification du registre de modeles
@@ -515,23 +537,35 @@ print("  2b+2c    : local scaling, diffusion, puis k-reciprocal.")
 print("Les hyperparametres sont en haut de la cellule (PP_*).")
 
 
-# %% Cellule 7 - Exploration visuelle (variante brute / centree / pca / zca)
-# Un SEUL arbre de widgets stable (modele + reference + k), sans recreer de
-# widgets ni imbriquer d'Output. La heatmap s'adapte automatiquement :
-# tri par genre si labels presents, sinon tri numerique naturel.
+# %% Cellule 7 - Exploration visuelle (representation + post-processing)
+# Widgets : modele + reference + slider k. La heatmap s'adapte automa-
+# tiquement (tri par genre si labels presents, sinon numerique naturel).
 #
-# Representation lue depuis `SIM_VARIANT` (cellule 2) avec fallback
-# `USE_CENTERED_SIM` :
-#   None               -> suit `USE_CENTERED_SIM`
-#   "raw"              -> brut
-#   "centered"         -> centre + L2
-#   "pca"              -> PCA whitening (+L2), n_components = WHITENING_N_COMPONENTS
-#   "zca"              -> ZCA whitening (+L2)
-# Les sims sont calculees UNE FOIS ici et memorisees dans `_sim_by_model`,
-# que la cellule 7-B reutilise si elle tourne apres.
-from IPython.display import display
-from benchmark_metrics import build_explorer, get_sim_variant
+# Representation : `SIM_VARIANT` (fallback `USE_CENTERED_SIM`).
+#   None / "raw" / "centered" / "pca" / "zca"
+#
+# Post-processing : `SIM_POSTPROC` (cellule 2).
+#   None / "none"        -> comportement historique, pas de post-processing
+#   "2a" .. "2b+2c"      -> une seule section (un seul arbre de widgets)
+#   ["none", "2a", ...]  -> une section par pipeline, cote a cote
+#
+# Hyperparametres PP_LS_K / PP_DIFF_* / PP_KR_* / PP_AQE_* lus depuis la
+# cellule 6-C si elle a tourne ; sinon valeurs par defaut (= defauts 6-C).
+# ATTENTION : la pipeline "2d" (alpha-QE) recombine les EMBEDDINGS bruts
+# (comme en 6-C), donc elle IGNORE la representation pca/zca.
+#
+# Les sims calculees sont memorisees dans `_sim_by_model_by_pp` (dict
+# {pp_kind: {model: sim}}) ; la cellule 7-B reutilise ce cache si elle
+# tourne apres, evitant tout recalcul.
+from IPython.display import display, HTML
+from benchmark_metrics import (
+    build_explorer, get_sim_variant, compute_sim, center_l2,
+)
+from graph_postprocess import (
+    local_scaling, diffusion, k_reciprocal_rerank, alpha_qe,
+)
 
+# --- Resolution de la variante de representation ---
 _use_centered = globals().get("USE_CENTERED_SIM", True)
 _variant = globals().get("SIM_VARIANT")
 if _variant is None:
@@ -542,40 +576,149 @@ if _variant not in ("raw", "centered", "pca", "zca"):
         f"SIM_VARIANT invalide : {_variant!r} "
         "(attendu : None, 'raw', 'centered', 'pca' ou 'zca')")
 
-print(f"exploration sur : {_variant}")
+# --- Resolution du post-processing ---
+_VALID_PP = {"none", "2a", "2a+2b", "2c", "2d", "2c+2b", "2b+2c"}
+_pp_choice = globals().get("SIM_POSTPROC", None)
+if _pp_choice is None:
+    _pp_list = ["none"]
+elif isinstance(_pp_choice, str):
+    _pp_list = [_pp_choice.lower()]
+elif isinstance(_pp_choice, (list, tuple)):
+    _pp_list = [str(x).lower() for x in _pp_choice]
+else:
+    raise ValueError(
+        f"SIM_POSTPROC invalide : {_pp_choice!r} (attendu : None, chaine "
+        f"ou liste parmi {sorted(_VALID_PP)})")
+_bad = [x for x in _pp_list if x not in _VALID_PP]
+if _bad:
+    raise ValueError(
+        f"SIM_POSTPROC contient des valeurs inconnues : {_bad} "
+        f"(autorisées : {sorted(_VALID_PP)})")
+if not _pp_list:
+    _pp_list = ["none"]
+
+print(f"representation  : {_variant}")
+print(f"post-processing : {_pp_list}")
+if "2d" in _pp_list and _variant not in ("raw", "centered"):
+    print(f"[warn] pipeline 2d ignore SIM_VARIANT={_variant!r} "
+          f"(alpha-QE repart des embeddings bruts).")
 
 _n_components_sim = globals().get("WHITENING_N_COMPONENTS", None)
-_sim_by_model = {
+
+
+def _apply_postproc(_sim, _embs, kind):
+    """Applique une chaine de la cellule 6-C (memes hyperparametres).
+
+    `_sim`  : similarite d'entree (deja dans la representation choisie).
+    `_embs` : embeddings bruts (utile uniquement pour alpha-QE, qui
+              recombine les vecteurs et ignore `_sim`).
+    """
+    _LS_K = globals().get("PP_LS_K", 7)
+    _D_K  = globals().get("PP_DIFF_K", 10)
+    _D_A  = globals().get("PP_DIFF_ALPHA", 0.9)
+    _K1   = globals().get("PP_KR_K1", 20)
+    _K2   = globals().get("PP_KR_K2", 6)
+    _KL   = globals().get("PP_KR_LAMBDA", 0.3)
+    _AQ_K = globals().get("PP_AQE_K", 3)
+    _AQ_A = globals().get("PP_AQE_ALPHA", 3.0)
+    _AQ_C = globals().get("PP_AQE_CENTER", None)
+    _rep  = globals().get("_variant", "raw")
+
+    kind = str(kind).lower()
+    if kind == "none":
+        return _sim
+    if kind == "2a":
+        return local_scaling(_sim, k=_LS_K)
+    if kind == "2a+2b":
+        W = local_scaling(_sim, k=_LS_K)
+        return diffusion(W, k=_D_K, alpha=_D_A)
+    if kind == "2c":
+        return k_reciprocal_rerank(_sim, k1=_K1, k2=_K2, lambda_value=_KL)
+    if kind == "2d":
+        _c = _AQ_C if _AQ_C is not None else (_rep == "centered")
+        E = _embs
+        if _c:
+            E = center_l2(E)
+        E = alpha_qe(E, k=_AQ_K, alpha=_AQ_A)
+        return compute_sim(E)
+    if kind == "2c+2b":
+        W = k_reciprocal_rerank(_sim, k1=_K1, k2=_K2, lambda_value=_KL)
+        W = local_scaling(W, k=_LS_K)
+        return diffusion(W, k=_D_K, alpha=_D_A)
+    if kind == "2b+2c":
+        W = local_scaling(_sim, k=_LS_K)
+        W = diffusion(W, k=_D_K, alpha=_D_A)
+        return k_reciprocal_rerank(W, k1=_K1, k2=_K2, lambda_value=_KL)
+    raise ValueError(f"pipeline inconnue : {kind!r}")
+
+
+# --- Sims de base (par modele), dans la representation choisie ---
+_base_sims = {
     n: get_sim_variant(
         r["embeddings"], _variant, n_components=_n_components_sim)
     for n, r in results.items()
 }
 
-_explore_results = {
-    n: {**r, "sim": _sim_by_model[n]} for n, r in results.items()
-}
-display(build_explorer(_explore_results))
+# --- Sims post-processees (par pipeline ET par modele) ---
+_sim_by_model_by_pp = {}
+for _pp in _pp_list:
+    _sim_by_model_by_pp[_pp] = {
+        n: _apply_postproc(_base_sims[n], r["embeddings"], _pp)
+        for n, r in results.items()
+    }
+
+# --- Alias historique (consomme par d'eventuels scripts externes) ---
+_first_pp = next((p for p in _pp_list if p != "none"), _pp_list[0])
+_sim_by_model = _sim_by_model_by_pp[_first_pp]
+
+# --- Affichage ---
+if len(_pp_list) == 1:
+    _explore = {
+        n: {**r, "sim": _sim_by_model_by_pp[_pp_list[0]][n]}
+        for n, r in results.items()
+    }
+    display(build_explorer(_explore))
+else:
+    for _pp in _pp_list:
+        _label = "sans post-processing" if _pp == "none" else _pp
+        display(HTML(
+            f"<h3 style='margin:1.2em 0 .3em 0;color:#4c72b0'>"
+            f"post-processing : <code>{_label}</code></h3>"))
+        _explore = {
+            n: {**r, "sim": _sim_by_model_by_pp[_pp][n]}
+            for n, r in results.items()
+        }
+        display(build_explorer(_explore))
 
 
 # %% Cellule 7-B - Top des paires les plus similaires (par modele)
-# Affiche les `TOPK_PAIRS` paires d'indices les plus proches selon la
-# representation retenue (SIM_VARIANT / USE_CENTERED_SIM). Sert a comparer
-# visuellement "quelles paires sont jugees les plus proches" entre les
-# variantes (brut / centre / pca / zca).
+# Affiche les `TOPK_PAIRS` paires d'indices les plus proches selon
+# (SIM_VARIANT + SIM_POSTPROC) de la cellule 2. Si SIM_POSTPROC contient
+# plusieurs variantes, chaque pipeline produit sa propre section.
+#
 #   - mode sequentiel : les top paires ont-elles un |i-j| petit ?
 #                        (si oui => le modele capte bien l'ordre manuel)
 #   - mode genre      : les top paires partagent-elles le meme genre ?
 #                        + precision@K affichee en bas.
-# Reutilise `_sim_by_model` de la cellule 7 si disponible, sinon recalcule.
+#
+# Reutilise `_sim_by_model_by_pp` de la cellule 7 si disponible ; sinon
+# recalcule localement (avec la meme logique post-processing).
 import re
 
-from benchmark_metrics import get_sim_variant
+from IPython.display import display, HTML
+from benchmark_metrics import (
+    get_sim_variant, compute_sim, center_l2,
+)
+from graph_postprocess import (
+    local_scaling, diffusion, k_reciprocal_rerank, alpha_qe,
+)
 
 TOPK_PAIRS = 25       # paires affichees par modele
 TOPK_MODEL = None     # None = tous les modeles ; sinon nom exact d'un modele
 TOPK_MIN_GAP = 0      # sequentiel : ignore |i-j| <= TOPK_MIN_GAP
 TOPK_PLOT = True      # ajoute un barplot horizontal par modele
 
+# --- Resolution de la representation ---
 _use_centered_top = globals().get("USE_CENTERED_SIM", True)
 _variant_top = globals().get("SIM_VARIANT")
 if _variant_top is None:
@@ -586,17 +729,84 @@ if _variant_top not in ("raw", "centered", "pca", "zca"):
         f"SIM_VARIANT invalide : {_variant_top!r} "
         "(attendu : None, 'raw', 'centered', 'pca' ou 'zca')")
 
+# --- Resolution du post-processing ---
+_VALID_PP_TOP = {"none", "2a", "2a+2b", "2c", "2d", "2c+2b", "2b+2c"}
+_pp_choice_top = globals().get("SIM_POSTPROC", None)
+if _pp_choice_top is None:
+    _pp_list_top = ["none"]
+elif isinstance(_pp_choice_top, str):
+    _pp_list_top = [_pp_choice_top.lower()]
+elif isinstance(_pp_choice_top, (list, tuple)):
+    _pp_list_top = [str(x).lower() for x in _pp_choice_top]
+else:
+    raise ValueError(f"SIM_POSTPROC invalide : {_pp_choice_top!r}")
+_bad = [x for x in _pp_list_top if x not in _VALID_PP_TOP]
+if _bad:
+    raise ValueError(
+        f"SIM_POSTPROC contient des valeurs inconnues : {_bad} "
+        f"(autorisées : {sorted(_VALID_PP_TOP)})")
+if not _pp_list_top:
+    _pp_list_top = ["none"]
+
+# --- Reutilisation de la cellule 7 ou recalcul independant ---
 try:
-    _sim_by_model_top = _sim_by_model   # calcule en cellule 7
-    print(f"top paires sur : {_variant_top} (sims reutilisees de la cellule 7)")
+    _sims_by_pp_top = _sim_by_model_by_pp     # calcule en cellule 7
+    print(f"top paires : representation={_variant_top}, "
+          f"post-processing={_pp_list_top} (sims reutilisees de la cellule 7)")
 except NameError:
+    print(f"top paires : recalcule depuis les embeddings "
+          f"(cellule 7 non lancee)")
+
+    def _pp_apply_top(_sim, _embs, kind):
+        _LS_K = globals().get("PP_LS_K", 7)
+        _D_K  = globals().get("PP_DIFF_K", 10)
+        _D_A  = globals().get("PP_DIFF_ALPHA", 0.9)
+        _K1   = globals().get("PP_KR_K1", 20)
+        _K2   = globals().get("PP_KR_K2", 6)
+        _KL   = globals().get("PP_KR_LAMBDA", 0.3)
+        _AQ_K = globals().get("PP_AQE_K", 3)
+        _AQ_A = globals().get("PP_AQE_ALPHA", 3.0)
+        _AQ_C = globals().get("PP_AQE_CENTER", None)
+        _rep  = globals().get("_variant_top", "raw")
+        kind = str(kind).lower()
+        if kind == "none":
+            return _sim
+        if kind == "2a":
+            return local_scaling(_sim, k=_LS_K)
+        if kind == "2a+2b":
+            W = local_scaling(_sim, k=_LS_K)
+            return diffusion(W, k=_D_K, alpha=_D_A)
+        if kind == "2c":
+            return k_reciprocal_rerank(_sim, k1=_K1, k2=_K2, lambda_value=_KL)
+        if kind == "2d":
+            _c = _AQ_C if _AQ_C is not None else (_rep == "centered")
+            E = _embs
+            if _c:
+                E = center_l2(E)
+            E = alpha_qe(E, k=_AQ_K, alpha=_AQ_A)
+            return compute_sim(E)
+        if kind == "2c+2b":
+            W = k_reciprocal_rerank(_sim, k1=_K1, k2=_K2, lambda_value=_KL)
+            W = local_scaling(W, k=_LS_K)
+            return diffusion(W, k=_D_K, alpha=_D_A)
+        if kind == "2b+2c":
+            W = local_scaling(_sim, k=_LS_K)
+            W = diffusion(W, k=_D_K, alpha=_D_A)
+            return k_reciprocal_rerank(W, k1=_K1, k2=_K2, lambda_value=_KL)
+        raise ValueError(f"pipeline inconnue : {kind!r}")
+
     _n_components_top = globals().get("WHITENING_N_COMPONENTS", None)
-    _sim_by_model_top = {
+    _base_top = {
         n: get_sim_variant(
             r["embeddings"], _variant_top, n_components=_n_components_top)
         for n, r in results.items()
     }
-    print(f"top paires sur : {_variant_top} (sims recalculees)")
+    _sims_by_pp_top = {}
+    for _pp in _pp_list_top:
+        _sims_by_pp_top[_pp] = {
+            n: _pp_apply_top(_base_top[n], r["embeddings"], _pp)
+            for n, r in results.items()
+        }
 
 
 def _nat_index(name):
@@ -637,63 +847,77 @@ def _top_pairs(sim, names, topk, min_gap=0):
 
 _models_to_show = [TOPK_MODEL] if TOPK_MODEL else list(results.keys())
 
-for _name in _models_to_show:
-    if _name not in results:
-        print(f"[skip] modele {_name!r} absent de `results`")
-        continue
-    _r = results[_name]
-    _names = _r["names"]
-    _sim = _sim_by_model_top[_name]
-    _mode = _detect_mode_top(_names)
-    _pairs = _top_pairs(_sim, _names, TOPK_PAIRS, TOPK_MIN_GAP)
+for _pp_cur in _pp_list_top:
+    if len(_pp_list_top) > 1:
+        _label = "sans post-processing" if _pp_cur == "none" else _pp_cur
+        display(HTML(
+            f"<h3 style='margin:1.2em 0 .3em 0;color:#4c72b0'>"
+            f"post-processing : <code>{_label}</code></h3>"))
 
-    print(f"\n=== {_name} ({_mode}) - top {TOPK_PAIRS} paires ===")
-    if _mode == "sequentiel":
-        print(f"{'#':>3s} {'sim':>7s} {'|i-j|':>6s}  "
-              f"{'#i':>4s} {'#j':>4s}  morceau_i  /  morceau_j")
-    else:
-        print(f"{'#':>3s} {'sim':>7s} {'same':>4s}  "
-              f"{'#i':>4s} {'#j':>4s}  morceau_i  /  morceau_j")
+    _sim_by_model_top = _sims_by_pp_top[_pp_cur]
+    _pp_suffix = "" if _pp_cur == "none" else f" [pp={_pp_cur}]"
+    _xlabel_tag = _variant_top + ("" if _pp_cur == "none" else f" + {_pp_cur}")
 
-    _same = 0
-    for _rank, (_s, _i, _j) in enumerate(_pairs, 1):
+    for _name in _models_to_show:
+        if _name not in results:
+            print(f"[skip] modele {_name!r} absent de `results`")
+            continue
+        _r = results[_name]
+        _names = _r["names"]
+        _sim = _sim_by_model_top[_name]
+        _mode = _detect_mode_top(_names)
+        _pairs = _top_pairs(_sim, _names, TOPK_PAIRS, TOPK_MIN_GAP)
+
+        print(f"\n=== {_name} ({_mode}) - top {TOPK_PAIRS} paires"
+              f"{_pp_suffix} ===")
         if _mode == "sequentiel":
-            _ii, _jj = _nat_index(_names[_i]), _nat_index(_names[_j])
-            _gap = (abs(_ii - _jj)
-                    if _ii is not None and _jj is not None else -1)
-            print(f"{_rank:3d} {_s:7.3f} {_gap:6d}  "
-                  f"{_i:4d} {_j:4d}  {_names[_i]}  /  {_names[_j]}")
+            print(f"{'#':>3s} {'sim':>7s} {'|i-j|':>6s}  "
+                  f"{'#i':>4s} {'#j':>4s}  morceau_i  /  morceau_j")
         else:
-            _gi, _gj = _genre_of(_names[_i]), _genre_of(_names[_j])
-            _ok = _gi == _gj
-            _same += int(_ok)
-            print(f"{_rank:3d} {_s:7.3f} {'oui' if _ok else 'non':>4s}  "
-                  f"{_i:4d} {_j:4d}  {_names[_i]}  /  {_names[_j]}")
+            print(f"{'#':>3s} {'sim':>7s} {'same':>4s}  "
+                  f"{'#i':>4s} {'#j':>4s}  morceau_i  /  morceau_j")
 
-    if _mode == "genre" and _pairs:
-        print(f"\nprecision@top{len(_pairs)} (meme genre) : "
-              f"{_same}/{len(_pairs)} = {_same / len(_pairs):.2f}")
+        _same = 0
+        for _rank, (_s, _i, _j) in enumerate(_pairs, 1):
+            if _mode == "sequentiel":
+                _ii, _jj = _nat_index(_names[_i]), _nat_index(_names[_j])
+                _gap = (abs(_ii - _jj)
+                        if _ii is not None and _jj is not None else -1)
+                print(f"{_rank:3d} {_s:7.3f} {_gap:6d}  "
+                      f"{_i:4d} {_j:4d}  {_names[_i]}  /  {_names[_j]}")
+            else:
+                _gi, _gj = _genre_of(_names[_i]), _genre_of(_names[_j])
+                _ok = _gi == _gj
+                _same += int(_ok)
+                print(f"{_rank:3d} {_s:7.3f} "
+                      f"{'oui' if _ok else 'non':>4s}  "
+                      f"{_i:4d} {_j:4d}  {_names[_i]}  /  {_names[_j]}")
 
-    if TOPK_PLOT and _pairs:
-        try:
-            import matplotlib.pyplot as plt
-            _labels = [_short(f"{_names[i]} / {_names[j]}")
-                       for _, i, j in _pairs][::-1]
-            _vals = [s for s, _, _ in _pairs][::-1]
-            _fig, _ax = plt.subplots(
-                figsize=(8, max(3.0, 0.28 * len(_vals))))
-            _ax.barh(range(len(_vals)), _vals,
-                     color="#4c72b0", alpha=0.85)
-            _ax.set_yticks(range(len(_vals)))
-            _ax.set_yticklabels(_labels, fontsize=7)
-            _ax.set_xlabel(f"similarite ({_variant_top})")
-            _ax.set_title(
-                f"{_name} - top {len(_vals)} paires similaires")
-            _ax.grid(axis="x", alpha=0.3)
-            _fig.tight_layout()
-            plt.show()
-        except Exception as _e:
-            print(f"[plot skip] {_e}")
+        if _mode == "genre" and _pairs:
+            print(f"\nprecision@top{len(_pairs)} (meme genre) : "
+                  f"{_same}/{len(_pairs)} = {_same / len(_pairs):.2f}")
+
+        if TOPK_PLOT and _pairs:
+            try:
+                import matplotlib.pyplot as plt
+                _labels = [_short(f"{_names[i]} / {_names[j]}")
+                           for _, i, j in _pairs][::-1]
+                _vals = [s for s, _, _ in _pairs][::-1]
+                _fig, _ax = plt.subplots(
+                    figsize=(8, max(3.0, 0.28 * len(_vals))))
+                _ax.barh(range(len(_vals)), _vals,
+                         color="#4c72b0", alpha=0.85)
+                _ax.set_yticks(range(len(_vals)))
+                _ax.set_yticklabels(_labels, fontsize=7)
+                _ax.set_xlabel(f"similarite ({_xlabel_tag})")
+                _ax.set_title(
+                    f"{_name} - top {len(_vals)} paires similaires"
+                    f"{_pp_suffix}")
+                _ax.grid(axis="x", alpha=0.3)
+                _fig.tight_layout()
+                plt.show()
+            except Exception as _e:
+                print(f"[plot skip] {_e}")
 
 
 # %% Cellule 8 - Diagnostics (AUCUN recalcul d'embeddings)
