@@ -20,6 +20,8 @@
 # Pipeline :
 #   1. `data_prep.ensure_wavs` garantit les WAV (idempotent).
 #   2. `model_zoo.get_embeddings` calcule OU recharge depuis le cache.
+#   2 bis. `model_zoo.get_embeddings_with_chunks` (cellule 5-B) : chunks par
+#      morceau, cache separe (uniquement utile pour SIM_VARIANT chunks_*).
 #   3. Rapport de geometrie par modele + tableau comparatif (mode auto).
 #   4. Selection du modele a explorer visuellement.
 #   5. Diagnostics (cellule 8, sans recalcul).
@@ -80,6 +82,12 @@ USE_CENTERED_SIM = False
 #   "centered" : centre + L2
 #   "pca"      : PCA whitening (+L2), cf. WHITENING_N_COMPONENTS (cellule 6-B)
 #   "zca"      : ZCA whitening (+L2)
+#   "chunks_meank"           : top-k mean de la matrice inter-chunks S
+#   "chunks_centered_meank"  : idem + centrage per-track (cf. Axis 1)
+#   "chunks_maxsim"          : MaxSim ColBERT-style (symetrique)
+#   "chunks_centered_maxsim" : MaxSim + centrage per-track
+#   "chunks_nointro_maxsim"  : MaxSim en jetant les 2 premiers chunks (intros)
+# Les variantes chunks_* necessitent la cellule 5-B (chunks en memoire).
 # NB : les cellules 8 et 9 continuent d'utiliser `USE_CENTERED_SIM` (brut
 # vs centre uniquement), `SIM_VARIANT` ne les impacte pas.
 SIM_VARIANT = None
@@ -103,6 +111,12 @@ SIM_VARIANT = None
 # NB : la cellule 6-C utilise `PP_BASE_VARIANT` (independant) pour sa
 # comparaison systematique de toutes les pipelines sur une seule base.
 SIM_POSTPROC = None
+
+# Fraction top-k pour les variantes SIM_VARIANT `chunks_*meank` :
+#   k = ceil(CHUNK_TOPK_R * m * n) sur la matrice inter-chunks (m x n).
+# Defaut 0.1 = moyenne des 10 % de paires de chunks les plus similaires.
+# Ignore par les variantes non-chunks.
+CHUNK_TOPK_R = 0.1
 
 
 # %% Cellule 3 - Verification du registre de modeles
@@ -187,6 +201,60 @@ if failed:
 
 if not results:
     raise RuntimeError("Aucun modele n'a pu produire d'embeddings.")
+
+
+# %% Cellule 5-B - Chunks par morceau (cache separe, optionnel)
+# Ne fait rien si aucun modele de `results` n'a d'extracteur de chunks
+# (actuellement : `clap`, `larger_clap_music`). Remplit
+# `results[name]["chunks"]` (liste par morceau, chaque element
+# (m_i, dim) L2-normalise par ligne).
+#
+# Utile UNIQUEMENT pour les SIM_VARIANT `chunks_*` (cellules 7 et 7-B).
+# Le cache disque est SEPARE de celui des moyennes : charger les chunks
+# ne modifie PAS le cache de `get_embeddings`. Le premier lancement fait
+# UN forward par morceau (comme la moyenne). Les lancements suivants
+# rechargent depuis `data/embeddings/<model>/<playlist>/<cfg>/chunks/`.
+#
+# /!\ Ordre conseille : cellules 4 -> 5 -> 5-B -> 6 -> ... -> 7.
+from model_zoo import get_embeddings_with_chunks, unload_model
+from benchmark_metrics import CHUNK_VARIANTS
+
+CHUNKS_FORCE = False      # True = recalcule tous les chunks (forward lourd)
+
+chunks_loaded = []        # noms des modeles pour lesquels les chunks sont dispo
+for _name in list(results.keys()):
+    try:
+        _chunks, _embs_from_chunks, _names_from_chunks = (
+            get_embeddings_with_chunks(
+                _name, wav_dir, run_tag, force=CHUNKS_FORCE))
+    except NotImplementedError as _e:
+        print(f"[skip chunks] {_name} : {_e}")
+        continue
+    except Exception as _e:
+        print(f"[ERREUR chunks] {_name} : {_e!r}")
+        continue
+    finally:
+        if FREE_MODEL_AFTER_EMBED:
+            unload_model(_name)
+
+    if list(_names_from_chunks) != list(results[_name]["names"]):
+        print(f"[warn] ordre des morceaux different pour {_name} "
+              f"-> chunks ignores.")
+        continue
+
+    results[_name]["chunks"] = _chunks
+    chunks_loaded.append(_name)
+    _n_total = sum(int(c.shape[0]) for c in _chunks)
+    print(f"  {_name} : {len(_chunks)} morceaux, "
+          f"{_n_total} chunks au total "
+          f"(moy {_n_total / max(1, len(_chunks)):.1f}/track)")
+
+if chunks_loaded:
+    print(f"\nModeles avec chunks : {chunks_loaded}")
+    print(f"SIM_VARIANT accepte desormais : {tuple(CHUNK_VARIANTS)}")
+else:
+    print("\nAucun chunks disponible. Les SIM_VARIANT chunks_* echoueront "
+          "dans les cellules 7 et 7-B.")
 
 
 # %% Cellule 6 - Comparatif qualite : brut vs centre + L2 (mode auto)
@@ -330,7 +398,7 @@ for name in results:
 #   2c  k-reciprocal           : re-ranking k-reciprocal
 #   2d  alpha-QE               : query expansion sur les embeddings
 #   2c+2b  KR + diffusion      : re-rank puis diffusion
-#   2b+2c  diffusion + KR      : diffusion puis re-rank
+#   2b+2c  diffusion + KR      : diffusion puis KR
 #
 # La representation du baseline suit `PP_BASE_VARIANT` (defaut = suit
 # `USE_CENTERED_SIM`, donc "centered" si la config n'a pas ete touchee).
@@ -563,6 +631,11 @@ print("Les hyperparametres sont en haut de la cellule (PP_*).")
 #
 # Representation : `SIM_VARIANT` (fallback `USE_CENTERED_SIM`).
 #   None / "raw" / "centered" / "pca" / "zca"
+#   + les variantes chunks_* (necessitent la cellule 5-B) :
+#     "chunks_meank" / "chunks_centered_meank" / "chunks_maxsim" /
+#     "chunks_centered_maxsim" / "chunks_nointro_maxsim"
+#   Si un modele n'a PAS de chunks en memoire (cellule 5-B non lancee ou
+#   skip), la variante chute sur `raw` pour CE modele (warning imprime).
 #
 # Post-processing : `SIM_POSTPROC` (cellule 2).
 #   None / "none"        -> comportement historique, pas de post-processing
@@ -572,14 +645,16 @@ print("Les hyperparametres sont en haut de la cellule (PP_*).")
 # Hyperparametres PP_LS_K / PP_DIFF_* / PP_KR_* / PP_AQE_* lus depuis la
 # cellule 6-C si elle a tourne ; sinon valeurs par defaut (= defauts 6-C).
 # ATTENTION : la pipeline "2d" (alpha-QE) recombine les EMBEDDINGS bruts
-# (comme en 6-C), donc elle IGNORE la representation pca/zca.
+# (comme en 6-C), donc elle IGNORE la representation pca/zca/chunks.
 #
-# Les sims calculees sont memorisees dans `_sim_by_model_by_pp` (dict
-# {pp_kind: {model: sim}}) ; la cellule 7-B reutilise ce cache si elle
-# tourne apres, evitant tout recalcul.
+# Les sims calculees sont memorisees dans
+#   `_sim_by_model_by_pp` : {pp_kind: {model: sim}}
+#   ET `_sim_cache_key`   : (variant, tuple(pp_list), chunk_topk_r)
+# La cellule 7-B reutilise ce cache SI la cle correspond ; sinon recalcule.
 from IPython.display import display, HTML
 from benchmark_metrics import (
     build_explorer, get_sim_variant, compute_sim, center_l2,
+    CHUNK_VARIANTS,
 )
 from graph_postprocess import (
     local_scaling, diffusion, k_reciprocal_rerank, alpha_qe,
@@ -591,10 +666,11 @@ _variant = globals().get("SIM_VARIANT")
 if _variant is None:
     _variant = "centered" if _use_centered else "raw"
 _variant = str(_variant).lower()
-if _variant not in ("raw", "centered", "pca", "zca"):
+_VALID_VARIANTS = ("raw", "centered", "pca", "zca") + tuple(CHUNK_VARIANTS)
+if _variant not in _VALID_VARIANTS:
     raise ValueError(
         f"SIM_VARIANT invalide : {_variant!r} "
-        "(attendu : None, 'raw', 'centered', 'pca' ou 'zca')")
+        f"(attendu : None, {_VALID_VARIANTS})")
 
 # --- Resolution du post-processing ---
 _VALID_PP = {"none", "2a", "2a+2b", "2c", "2d", "2c+2b", "2b+2c"}
@@ -624,6 +700,7 @@ if "2d" in _pp_list and _variant not in ("raw", "centered"):
           f"(alpha-QE repart des embeddings bruts).")
 
 _n_components_sim = globals().get("WHITENING_N_COMPONENTS", None)
+_chunk_topk_r = float(globals().get("CHUNK_TOPK_R", 0.1))
 
 
 def _apply_postproc(_sim, _embs, kind):
@@ -672,12 +749,30 @@ def _apply_postproc(_sim, _embs, kind):
     raise ValueError(f"pipeline inconnue : {kind!r}")
 
 
+def _resolve_variant_for_model(r, _variant):
+    """Retourne (variant_effectif, chunks_pour_ce_modele).
+
+    Si la variante choisie est `chunks_*` mais que le modele n'a pas de
+    chunks en memoire (cellule 5-B non lancee / skip), on chute sur `raw`
+    avec un warning (une seule fois par modele).
+    """
+    if _variant in CHUNK_VARIANTS and "chunks" not in r:
+        print(f"[warn] {r.get('names', ['?'])[0][:0] or ''}"
+              f"modele sans chunks -> fallback 'raw' pour cette variante")
+        return "raw", None
+    return _variant, r.get("chunks")
+
+
 # --- Sims de base (par modele), dans la representation choisie ---
-_base_sims = {
-    n: get_sim_variant(
-        r["embeddings"], _variant, n_components=_n_components_sim)
-    for n, r in results.items()
-}
+_base_sims = {}
+for _n, _r in results.items():
+    _v_eff, _chunks_eff = _resolve_variant_for_model(_r, _variant)
+    _base_sims[_n] = get_sim_variant(
+        _r["embeddings"], _v_eff,
+        n_components=_n_components_sim,
+        chunks=_chunks_eff,
+        chunks_topk_r=_chunk_topk_r,
+    )
 
 # --- Sims post-processees (par pipeline ET par modele) ---
 _sim_by_model_by_pp = {}
@@ -686,6 +781,10 @@ for _pp in _pp_list:
         n: _apply_postproc(_base_sims[n], r["embeddings"], _pp)
         for n, r in results.items()
     }
+
+# --- Cle de cache pour la cellule 7-B (evite un cache perime si on change
+#     SIM_VARIANT ou SIM_POSTPROC entre 7 et 7-B) ---
+_sim_cache_key = (_variant, tuple(_pp_list), _chunk_topk_r)
 
 # --- Alias historique (consomme par d'eventuels scripts externes) ---
 _first_pp = next((p for p in _pp_list if p != "none"), _pp_list[0])
@@ -720,11 +819,12 @@ else:
 #   - mode non etiquete : `sim` + noms uniquement. **Aucune interpretation
 #     basee sur l'ordre de tri** (l'ordre n'est pas une verite).
 #
-# Reutilise `_sim_by_model_by_pp` de la cellule 7 si disponible ; sinon
-# recalcule localement (avec la meme logique post-processing).
+# Reutilise `_sim_by_model_by_pp` de la cellule 7 SI la cle de cache
+# `_sim_cache_key` correspond ; sinon recalcule localement (avec la meme
+# logique representation + post-processing).
 from IPython.display import display, HTML
 from benchmark_metrics import (
-    get_sim_variant, compute_sim, center_l2,
+    get_sim_variant, compute_sim, center_l2, CHUNK_VARIANTS,
 )
 from graph_postprocess import (
     local_scaling, diffusion, k_reciprocal_rerank, alpha_qe,
@@ -740,10 +840,11 @@ _variant_top = globals().get("SIM_VARIANT")
 if _variant_top is None:
     _variant_top = "centered" if _use_centered_top else "raw"
 _variant_top = str(_variant_top).lower()
-if _variant_top not in ("raw", "centered", "pca", "zca"):
+_VALID_VARIANTS_TOP = ("raw", "centered", "pca", "zca") + tuple(CHUNK_VARIANTS)
+if _variant_top not in _VALID_VARIANTS_TOP:
     raise ValueError(
         f"SIM_VARIANT invalide : {_variant_top!r} "
-        "(attendu : None, 'raw', 'centered', 'pca' ou 'zca')")
+        f"(attendu : None, {_VALID_VARIANTS_TOP})")
 
 # --- Resolution du post-processing ---
 _VALID_PP_TOP = {"none", "2a", "2a+2b", "2c", "2d", "2c+2b", "2b+2c"}
@@ -764,16 +865,27 @@ if _bad:
 if not _pp_list_top:
     _pp_list_top = ["none"]
 
+_chunk_topk_r_top = float(globals().get("CHUNK_TOPK_R", 0.1))
+_top_cache_key = (_variant_top, tuple(_pp_list_top), _chunk_topk_r_top)
+
 
 # --- Reutilisation de la cellule 7 ou recalcul independant ---
+_reuse = False
 try:
-    _sims_by_pp_top = _sim_by_model_by_pp     # calcule en cellule 7
-    print(f"top paires : representation={_variant_top}, "
-          f"post-processing={_pp_list_top} (sims reutilisees de la cellule 7)")
+    if _sim_cache_key == _top_cache_key:
+        _sims_by_pp_top = _sim_by_model_by_pp     # calcule en cellule 7
+        _reuse = True
+        print(f"top paires : representation={_variant_top}, "
+              f"post-processing={_pp_list_top} "
+              f"(sims reutilisees de la cellule 7)")
+    else:
+        print(f"top paires : (SIM_VARIANT / SIM_POSTPROC / CHUNK_TOPK_R "
+              f"differents de la cellule 7) -> recalcul")
 except NameError:
     print(f"top paires : recalcule depuis les embeddings "
           f"(cellule 7 non lancee)")
 
+if not _reuse:
     def _pp_apply_top(_sim, _embs, kind):
         _LS_K = globals().get("PP_LS_K", 7)
         _D_K  = globals().get("PP_DIFF_K", 10)
@@ -813,11 +925,19 @@ except NameError:
         raise ValueError(f"pipeline inconnue : {kind!r}")
 
     _n_components_top = globals().get("WHITENING_N_COMPONENTS", None)
-    _base_top = {
-        n: get_sim_variant(
-            r["embeddings"], _variant_top, n_components=_n_components_top)
-        for n, r in results.items()
-    }
+    _base_top = {}
+    for _n, _r in results.items():
+        if _variant_top in CHUNK_VARIANTS and "chunks" not in _r:
+            print(f"[warn] modele {_n} sans chunks -> fallback 'raw'")
+            _v_eff2, _ch_eff2 = "raw", None
+        else:
+            _v_eff2, _ch_eff2 = _variant_top, _r.get("chunks")
+        _base_top[_n] = get_sim_variant(
+            _r["embeddings"], _v_eff2,
+            n_components=_n_components_top,
+            chunks=_ch_eff2,
+            chunks_topk_r=_chunk_topk_r_top,
+        )
     _sims_by_pp_top = {}
     for _pp in _pp_list_top:
         _sims_by_pp_top[_pp] = {

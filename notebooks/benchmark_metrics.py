@@ -10,6 +10,9 @@
 #     multi-layers produits par `model_zoo.get_embeddings_all_layers`).
 #   - Cellule D : blanchiment PCA / ZCA avec recalcul des memes metriques
 #     (genre OU sequentiel) pour diagnostiquer l'anisotropie des embeddings.
+#   - Cellule E : variantes "chunks" (Axis 1) - similarite fine-grained
+#     (MaxSim, top-k mean sur la matrice inter-chunks) a partir des chunks
+#     par morceau fournis par `model_zoo.get_embeddings_with_chunks`.
 #
 # **Deux types de playlists supportes, sans configuration :**
 #
@@ -458,33 +461,233 @@ def whitening_report(model_name, embeddings, names,
     return out
 
 
-def get_sim_variant(embeddings, variant="raw", n_components=None):
-    """Matrice de similarite cosinus pour une variante de representation.
+# %% Cellule 4-C - Variantes "chunks" (Axis 1 : fine-grained similarity)
+# Remplace la moyenne des 10-s par des agregations sur la matrice de
+# similarite INTER-CHUNKS S (m x n). Sert a tester si les chunks portent de
+# l'information que la moyenne ecrase (et si le centrage per-track aide).
+#
+# Chaque variante correspond a une agregation differente :
+#   - chunks_meank           : moyenne des k paires de chunks les plus
+#                              similaires, k = ceil(r * m * n). Recompense
+#                              les paires qui partagent des segments tres
+#                              proches meme si la moyenne globale est plate.
+#   - chunks_maxsim          : MaxSim ColBERT-style : pour chaque chunk de A,
+#                              max de sim avec les chunks de B, moyenne sur
+#                              A ; symetrise par moyenne avec B->A.
+#   - chunks_centered_*      : variante centree. Pour chaque morceau, on
+#                              retire a chaque chunk la moyenne des chunks
+#                              du morceau (a_i <- a_i - mean(chunks_A)),
+#                              SANS renormaliser (renormer amplifierait le
+#                              bruit des chunks proches du centre, cf. Axis 1).
+#   - chunks_nointro_maxsim  : MaxSim apres avoir jete les 2 premiers chunks
+#                              (intros generiques -> biais de similarite).
+#
+# Le parametre `r` (fraction top-k) est configurable via `CHUNK_TOPK_R`
+# dans Benchmark_Modeles.py (defaut 0.1).
+#
+# Toutes ces variantes consomment des chunks fournis par
+# `model_zoo.get_embeddings_with_chunks` (L2-normalises par ligne).
+
+CHUNK_VARIANTS = (
+    "chunks_meank",
+    "chunks_centered_meank",
+    "chunks_maxsim",
+    "chunks_centered_maxsim",
+    "chunks_nointro_maxsim",
+)
+
+
+def _chunks_normalize(chunks):
+    """L2-normalise chaque ligne d'un (m, d) array. No-op si deja norme."""
+    if chunks is None:
+        return chunks
+    arr = np.asarray(chunks, dtype=np.float32)
+    if arr.size == 0:
+        return arr
+    norms = np.linalg.norm(arr, axis=1, keepdims=True)
+    norms[norms == 0] = 1.0
+    return arr / norms
+
+
+def _center_chunks(chunks):
+    """Centrage per-track : a_i <- a_i - mean(chunks_A), sans renormaliser.
+
+    Applique apres L2-normalisation par chunk (les chunks fournis par le
+    cache sont deja unitaires). Le resultat n'est PAS renormalise : les
+    chunks proches du centre du morceau deviennent de petits vecteurs et
+    seraient amplifies si on forcait leur norme a 1 (cf. Axis 1).
+    """
+    arr = np.asarray(chunks, dtype=np.float32)
+    if arr.size == 0 or arr.shape[0] == 0:
+        return arr
+    mean = arr.mean(axis=0, keepdims=True)
+    return arr - mean
+
+
+def _chunks_drop_intro(chunks, n_skip=2):
+    """Jette les `n_skip` premiers chunks (intros generiques).
+
+    Conserve toute la liste si le morceau a <= n_skip chunks (au moins 1
+    chunk survit dans tous les cas).
+    """
+    arr = np.asarray(chunks, dtype=np.float32)
+    if arr.shape[0] <= n_skip:
+        return arr
+    return arr[n_skip:]
+
+
+def _chunks_prepare(chunks, centered=False, skip_intro=0):
+    """Prepare un morceau pour une variante chunks.
+
+    Ordre :
+      1. skip_intro       : jetter les N premiers chunks (intros), si N>0.
+      2. normalize        : L2-normaliser chaque chunk (cosine ready).
+      3. centered         : centrage per-track (a_i <- a_i - mean), SANS
+                            renormaliser.
+
+    Le centrage s'applique sur des chunks DEJA normalises (semantique :
+    retirer la composante commune du morceau sans amplifier le bruit).
+    """
+    arr = np.asarray(chunks, dtype=np.float32)
+    if skip_intro:
+        arr = _chunks_drop_intro(arr, n_skip=skip_intro)
+    arr = _chunks_normalize(arr)
+    if centered:
+        arr = _center_chunks(arr)
+    return arr
+
+
+def _chunk_sim_meank(A, B, r=0.1):
+    """Top-k mean de la matrice inter-chunks S (m x n).
+
+    k = max(1, ceil(r * m * n)). k = m * n donne la moyenne brute de S.
+    """
+    if A.shape[0] == 0 or B.shape[0] == 0:
+        return float("nan")
+    S = A @ B.T
+    flat = S.ravel()
+    total = flat.size
+    k = max(1, int(np.ceil(r * total)))
+    if k >= total:
+        return float(flat.mean())
+    top = np.partition(flat, -k)[-k:]
+    return float(top.mean())
+
+
+def _chunk_sim_maxsim(A, B):
+    """MaxSim symetrique (ColBERT-style) sur la matrice inter-chunks S.
+
+    a2b = moyenne sur les chunks de A du max de sim avec B.
+    b2a = moyenne sur les chunks de B du max de sim avec A.
+    Symetrisation = moyenne (a2b + b2a) / 2.
+    """
+    if A.shape[0] == 0 or B.shape[0] == 0:
+        return float("nan")
+    S = A @ B.T
+    a2b = float(S.max(axis=1).mean())
+    b2a = float(S.max(axis=0).mean())
+    return 0.5 * (a2b + b2a)
+
+
+def _chunks_pair_sim_matrix(chunks_list, kind, r=0.1):
+    """Calcule une matrice de similarite (n, n) a partir de chunks par track.
+
+    `chunks_list` : list[np.ndarray], chaque element (m_i, dim).
+    `kind`        : une des `CHUNK_VARIANTS`.
+    `r`           : fraction top-k pour `*meank` (defaut 0.1).
+
+    La diagonale est forcee a 1.0 (convention cosine self-sim), ce qui
+    garantit que `i` n'est jamais son propre plus proche voisin dans les
+    tris en aval (kNN, local scaling, diffusion, ...).
+    """
+    kind_l = str(kind).lower()
+    if kind_l not in CHUNK_VARIANTS:
+        raise ValueError(
+            f"variante chunks inconnue : {kind!r}. "
+            f"Attendu : une des {CHUNK_VARIANTS}.")
+
+    n = len(chunks_list)
+    centered = "centered" in kind_l
+    use_maxsim = "maxsim" in kind_l
+    use_meank = "meank" in kind_l
+    skip_intro = 2 if kind_l.startswith("chunks_nointro") else 0
+
+    prepared = [
+        _chunks_prepare(c, centered=centered, skip_intro=skip_intro)
+        for c in chunks_list
+    ]
+
+    sim = np.eye(n, dtype=np.float32)
+    for i in range(n):
+        Ai = prepared[i]
+        if Ai.shape[0] == 0:
+            continue
+        for j in range(i + 1, n):
+            Aj = prepared[j]
+            if Aj.shape[0] == 0:
+                continue
+            if use_meank:
+                s = _chunk_sim_meank(Ai, Aj, r=r)
+            elif use_maxsim:
+                s = _chunk_sim_maxsim(Ai, Aj)
+            else:
+                s = float("nan")
+            sim[i, j] = s
+            sim[j, i] = s
+    return sim
+
+
+def get_sim_variant(embeddings, variant="raw", n_components=None,
+                    chunks=None, chunks_topk_r=0.1):
+    """Matrice de similarite pour une variante de representation.
 
     Dispatcher utilise par les cellules 7 et 7-B du point d'entree
     (`Benchmark_Modeles.py`) pour basculer l'exploration visuelle et le
-    top des paires sur une autre representation des MEMES embeddings.
+    top des paires sur une autre representation des MEMES embeddings (ou
+    sur les chunks par morceau, cf. Axis 1).
 
-    Variantes :
+    Variantes "embeddings" (ignorent `chunks`) :
       - "raw"      : embeddings tels quels (supposes deja L2-normalises)
       - "centered" : `center_l2` (retrait moyenne + renorm L2)
       - "pca"      : `whiten_pca` (+L2), `n_components` transmis
       - "zca"      : `whiten_zca` (+L2)
+
+    Variantes "chunks" (necessitent `chunks=` non-None) :
+      - "chunks_meank"           : top-k mean de S, k = ceil(r * m * n)
+      - "chunks_centered_meank"  : idem + centrage per-track
+      - "chunks_maxsim"          : MaxSim symetrique
+      - "chunks_centered_maxsim" : MaxSim + centrage per-track
+      - "chunks_nointro_maxsim"  : MaxSim en jetant les 2 premiers chunks
+
+    `chunks` : list[np.ndarray], chaque element (m_i, dim) L2-normalise
+        (sortie de `model_zoo.get_embeddings_with_chunks`). Ignore pour les
+        variantes "embeddings".
+    `chunks_topk_r` : fraction top-k pour les variantes `*meank`.
     """
     v = str(variant).lower()
-    if v == "raw":
-        emb = embeddings
-    elif v == "centered":
-        emb = center_l2(embeddings)
-    elif v == "pca":
-        emb = whiten_pca(embeddings, n_components=n_components)
-    elif v == "zca":
-        emb = whiten_zca(embeddings)
-    else:
-        raise ValueError(
-            f"variante inconnue {variant!r} "
-            "(attendu : 'raw', 'centered', 'pca' ou 'zca')")
-    return compute_sim(emb)
+    if v in ("raw", "centered", "pca", "zca"):
+        if v == "raw":
+            emb = embeddings
+        elif v == "centered":
+            emb = center_l2(embeddings)
+        elif v == "pca":
+            emb = whiten_pca(embeddings, n_components=n_components)
+        else:
+            emb = whiten_zca(embeddings)
+        return compute_sim(emb)
+
+    if v in CHUNK_VARIANTS:
+        if chunks is None:
+            raise ValueError(
+                f"variante {variant!r} requiert `chunks=` (liste par "
+                "morceau d'arrays (m_i, dim) L2-normalises ; cf. "
+                "`model_zoo.get_embeddings_with_chunks`).")
+        return _chunks_pair_sim_matrix(chunks, v, r=chunks_topk_r)
+
+    raise ValueError(
+        f"variante inconnue {variant!r} "
+        f"(attendu : 'raw', 'centered', 'pca', 'zca', ou une des "
+        f"{CHUNK_VARIANTS})")
 
 
 # %% Cellule 5 - Heatmap globale (tri auto : genre OU ordre numerique)

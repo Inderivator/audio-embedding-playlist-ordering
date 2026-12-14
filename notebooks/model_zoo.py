@@ -15,6 +15,12 @@
 #     embs_by_layer, names, layers = get_embeddings_all_layers(
 #         model_name, wav_dir, playlist_tag, force=False, layers=None)
 #
+# Contrat pour Axis 1 (chunks par morceau) :
+#
+#     from model_zoo import get_embeddings_with_chunks
+#     chunks, embeddings, names = get_embeddings_with_chunks(
+#         model_name, wav_dir, playlist_tag, force=False)
+#
 # Un module .py s'execute a l'import : inutile de lancer ses cellules a la
 # main, `from model_zoo import ...` suffit. Le registre `MODELS` est fige des
 # l'import ; si `get_embeddings` leve "Modele inconnu" alors que le nom est
@@ -60,6 +66,15 @@
 #   sur un fallback per-layer (1 forward par layer demande). Passer
 #   `layers=[3, 6, 9, 12]` pour borner le cout.
 #
+# Chunks par morceau (Axis 1 - `get_embeddings_with_chunks`) :
+#   Un cache SEPARE du cache des moyennes stocke pour chaque morceau la
+#   liste des embeddings par chunk (L2-normalises par ligne) ainsi que
+#   l'embedding moyen (= `get_embeddings`, pour coherence). Sert aux
+#   variantes `SIM_VARIANT` `chunks_*` de `benchmark_metrics`.
+#   Ce cache a sa propre version (`CHUNKS_VERSION`) et son propre
+#   sous-dossier (`chunks/`) : charger les chunks N'INVALIDE PAS le cache
+#   des moyennes, et vice-versa.
+#
 # IMPORTANT - version de `transformers` :
 #   `transformers >= 4.48` introduit un dispatch d'attention obligatoire
 #   (`AttentionInterface`) qui casse MuQ et MusicFM :
@@ -95,10 +110,18 @@
 #     data/embeddings/<model>/<playlist_tag>/<embed_cfg SANS layer>/[<model_kwargs>/]embeddings_all_layers.npz
 #     data/embeddings/<model>/<playlist_tag>/<embed_cfg SANS layer>/[<model_kwargs>/]meta_all_layers.json
 #
+# Cache disque des chunks (Axis 1) :
+#     data/embeddings/<model>/<playlist_tag>/<embed_cfg>/[<model_kwargs>/]chunks/chunks.npy
+#     data/embeddings/<model>/<playlist_tag>/<embed_cfg>/[<model_kwargs>/]chunks/chunk_offsets.npy
+#     data/embeddings/<model>/<playlist_tag>/<embed_cfg>/[<model_kwargs>/]chunks/names.npy
+#     data/embeddings/<model>/<playlist_tag>/<embed_cfg>/[<model_kwargs>/]chunks/embeddings.npy
+#     data/embeddings/<model>/<playlist_tag>/<embed_cfg>/[<model_kwargs>/]chunks/meta.json
+#
 # `embed_cfg` encode UNIQUEMENT ce qui change les embeddings (sr, chunk_sec,
 # pooling, layer). Changer k/w/seuil de metrique ne touche donc pas ce cache.
 # `EMBED_VERSION` sert a invalider le cache quand la LOGIQUE d'embedding
 # change sans que `embed_cfg` ni `model_kwargs` ne changent.
+# `CHUNKS_VERSION` joue le meme role pour le cache des chunks.
 
 # %% Cellule 1 - Imports
 from __future__ import annotations
@@ -117,6 +140,7 @@ import torch
 
 EMBED_ROOT = Path("data/embeddings")
 EMBED_VERSION = 2  # incrementer pour invalider le cache apres changement de logique
+CHUNKS_VERSION = 1  # idem, pour le cache chunks (Axis 1)
 
 
 # %% Cellule 2 - Registre des modeles
@@ -681,7 +705,15 @@ def _clap_pool_mean_hidden(model, inputs):
         pooled = proj(pooled)
     return pooled
 
-def _embed_clap(handle, path, cfg):
+def _embed_clap_chunks(handle, path, cfg):
+    """Variante par-chunk de `_embed_clap` : renvoie la LISTE des vecteurs
+    de chunk (chacun (dim,)), NON L2-normalises (sortie brute du pooler ou
+    de `mean_hidden`, exactement ce que `_embed_clap` moyenne ensuite).
+
+    Utilise pour Axis 1 (`get_embeddings_with_chunks`) : permettre des
+    similarites fine-grained (MaxSim, top-k mean sur la matrice inter-chunks)
+    plutot que la moyenne des 10-s.
+    """
     sr = int(cfg["sr"])
     chunk_len = int(cfg["chunk_sec"] * sr)
     y, _ = librosa.load(str(path), sr=sr, mono=True)
@@ -697,7 +729,7 @@ def _embed_clap(handle, path, cfg):
             f"(attendu : {' / '.join(_CLAP_POOLS)})."
         )
 
-    embs = []
+    chunks = []
     for c in _iter_chunks(y, chunk_len, pad=False):
         inputs = processor(audios=c, sampling_rate=sr,
                            return_tensors="pt").to(device)
@@ -706,8 +738,18 @@ def _embed_clap(handle, path, cfg):
                 vec = _clap_pool_mean_hidden(model, inputs)
             else:
                 vec = _to_audio_vector(model.get_audio_features(**inputs))
-        embs.append(vec.cpu().numpy()[0])
-    return np.mean(embs, axis=0)
+        chunks.append(vec.cpu().numpy()[0])
+    return chunks
+
+
+def _embed_clap(handle, path, cfg):
+    """Moyenne des embeddings par chunk (comportement historique).
+
+    Delegue a `_embed_clap_chunks` pour partager strictement la meme boucle
+    de forward (le resultat est bit-identique a l'ancienne implementation).
+    """
+    chunks = _embed_clap_chunks(handle, path, cfg)
+    return np.mean(chunks, axis=0)
 
 
 def _model_input_arg(model):
@@ -981,6 +1023,16 @@ _EMBEDDERS = {
     "mert_330m": _embed_mert,
     "muq_large": _embed_muq,
     "musicfm": _embed_musicfm,
+}
+
+
+# Extracteurs "par chunk" (Axis 1). Ne renvoient pas la moyenne : la LISTE
+# des embeddings par chunk. Utilises uniquement par
+# `get_embeddings_with_chunks`. Un modele absent de ce dict renvoie
+# NotImplementedError sur `get_embeddings_with_chunks`.
+_EMBED_CHUNKERS = {
+    "clap": _embed_clap_chunks,
+    "larger_clap_music": _embed_clap_chunks,
 }
 
 
@@ -1262,6 +1314,15 @@ def cache_dir_all_layers(model_name, playlist_tag):
     return base / mk if mk else base
 
 
+def cache_dir_chunks(model_name, playlist_tag):
+    """Cache des chunks (Axis 1) : sous-dossier `chunks/` dedie.
+
+    Separe du cache des moyennes (`cache_dir`), donc charger les chunks
+    n'invalide JAMAIS le cache de `get_embeddings` et reciproquement.
+    """
+    return cache_dir(model_name, playlist_tag) / "chunks"
+
+
 def get_embeddings(model_name, wav_dir, playlist_tag, force=False):
     """Retourne (embeddings L2-normalisees, noms) pour un modele et une playlist.
 
@@ -1332,6 +1393,156 @@ def get_embeddings(model_name, wav_dir, playlist_tag, force=False):
     print(f"[calc]  {model_name} | {playlist_tag} -> {embeddings.shape} "
           f"({time.time() - t0:.0f}s)")
     return embeddings, list(names)
+
+
+def get_embeddings_with_chunks(model_name, wav_dir, playlist_tag, force=False):
+    """Comme `get_embeddings` mais retourne AUSSI les embeddings par chunk.
+
+    Axis 1 : permet des similarites fine-grained (MaxSim, top-k mean sur la
+    matrice inter-chunks) sans repayer les forwards.
+
+    Parameters
+    ----------
+    model_name : str
+        Cle dans `MODELS`. Doit avoir un extracteur dans `_EMBED_CHUNKERS`
+        (`clap`, `larger_clap_music` actuellement).
+    wav_dir : str | Path
+    playlist_tag : str
+    force : bool
+        Recalcule et ecrase le cache chunks.
+
+    Returns
+    -------
+    chunks : list[np.ndarray]
+        Liste par morceau, chaque element `(m_i, dim)` L2-normalise par
+        ligne (chaque chunk est un vecteur unitaire). `m_i` varie par
+        morceau (duree / `chunk_sec`, arrondi superieur, dernier chunk
+        eventuellement plus court). Longueur de la liste = n_tracks.
+    embeddings : np.ndarray, (n_tracks, dim)
+        L2-normalisees, identique a ce que renverrait `get_embeddings` pour
+        le meme couple modele/playlist (moyenne des chunks bruts, puis L2).
+    names : list[str]
+        Ordre des WAV (identique a `get_embeddings`).
+
+    Cache
+    -----
+    Sous-dossier dedie `chunks/` sous `cache_dir(model_name, playlist_tag)`.
+    Version independante `CHUNKS_VERSION`. `force=True` recalcule.
+
+    Notes
+    -----
+    - Les chunks stockes sont L2-normalises AVANT sauvegarde (cosine sim =
+      simple produit scalaire en aval). L'embedding moyen est derive des
+      chunks BRUTS (avant normalisation) pour rester strictement identique
+      a `get_embeddings` ; les deux sont sauvegardes.
+    - Ne modifie PAS le cache des moyennes (`get_embeddings`).
+    """
+    if model_name not in MODELS:
+        raise KeyError(
+            f"Modele inconnu : {model_name!r}. Disponibles : {available_models()}"
+        )
+    if model_name not in _EMBED_CHUNKERS:
+        raise NotImplementedError(
+            f"Pas d'extracteur de chunks pour {model_name!r}. "
+            f"Disponibles : {list(_EMBED_CHUNKERS)}."
+        )
+
+    cache = cache_dir_chunks(model_name, playlist_tag)
+    chunks_file = cache / "chunks.npy"
+    offsets_file = cache / "chunk_offsets.npy"
+    names_file = cache / "names.npy"
+    emb_file = cache / "embeddings.npy"
+    meta_file = cache / "meta.json"
+
+    expected_cfg = MODELS[model_name]["embed_cfg"]
+    expected_kw = MODELS[model_name].get("model_kwargs") or {}
+
+    if (not force
+            and chunks_file.exists() and offsets_file.exists()
+            and names_file.exists() and emb_file.exists() and meta_file.exists()):
+        meta = json.loads(meta_file.read_text())
+        if (meta.get("model_id") == MODELS[model_name]["model_id"]
+                and meta.get("embed_cfg") == expected_cfg
+                and (meta.get("model_kwargs") or {}) == expected_kw
+                and meta.get("version") == CHUNKS_VERSION):
+            flat = np.load(chunks_file)         # deja L2-normalise par ligne
+            offsets = np.load(offsets_file)     # (n_tracks + 1,)
+            names = [str(n) for n in np.load(names_file)]
+            embs = np.load(emb_file)
+            chunks = [
+                flat[int(offsets[i]):int(offsets[i + 1])]
+                for i in range(len(names))
+            ]
+            n_total = int(offsets[-1])
+            print(f"[cache-chunks] {model_name} | {playlist_tag} -> "
+                  f"{len(names)} tracks, {n_total} chunks "
+                  f"(moy {n_total / max(1, len(names)):.1f}/track), "
+                  f"dim={flat.shape[1]}")
+            return chunks, embs, names
+
+    wav_files = sorted(Path(wav_dir).glob("*.wav"))
+    if not wav_files:
+        raise FileNotFoundError(f"Aucun WAV trouve dans {wav_dir}.")
+
+    handle = load_model(model_name)
+    chunk_fn = _EMBED_CHUNKERS[model_name]
+    cfg = MODELS[model_name]["embed_cfg"]
+
+    t0 = time.time()
+    all_chunks_raw = []      # concatenation des chunks bruts
+    chunk_counts = []        # nombre de chunks par morceau
+    vectors_mean = []        # moyenne brute par morceau (avant L2)
+    names = []
+    for i, f in enumerate(wav_files, 1):
+        cl = chunk_fn(handle, f, cfg)
+        if not cl:
+            raise RuntimeError(
+                f"{model_name} : aucun chunk produit sur {f.name}.")
+        chunk_counts.append(len(cl))
+        all_chunks_raw.extend(cl)
+        vectors_mean.append(np.mean(cl, axis=0))
+        names.append(f.stem)
+        if i % 10 == 0 or i == len(wav_files):
+            print(f"  [{i}/{len(wav_files)}] {time.time() - t0:.1f}s")
+
+    embeddings = np.vstack(vectors_mean)
+    embeddings /= np.linalg.norm(embeddings, axis=1, keepdims=True) + 1e-9
+
+    chunks_flat = np.vstack(all_chunks_raw).astype(np.float32)
+    norms = np.linalg.norm(chunks_flat, axis=1, keepdims=True)
+    norms[norms == 0] = 1.0
+    chunks_flat_norm = (chunks_flat / norms).astype(np.float32)
+
+    offsets = np.zeros(len(chunk_counts) + 1, dtype=np.int64)
+    offsets[1:] = np.cumsum(chunk_counts)
+
+    cache.mkdir(parents=True, exist_ok=True)
+    np.save(chunks_file, chunks_flat_norm)
+    np.save(offsets_file, offsets)
+    np.save(names_file, np.array(names))
+    np.save(emb_file, embeddings)
+    meta_file.write_text(json.dumps({
+        "model_name": model_name,
+        "model_id": MODELS[model_name]["model_id"],
+        "embed_cfg": cfg,
+        "model_kwargs": MODELS[model_name].get("model_kwargs") or {},
+        "version": CHUNKS_VERSION,
+        "dim": int(chunks_flat_norm.shape[1]),
+        "n_tracks": len(names),
+        "n_chunks_total": int(offsets[-1]),
+        "chunks_per_track": {str(nm): int(c)
+                             for nm, c in zip(names, chunk_counts)},
+        "playlist_tag": playlist_tag,
+        "wav_dir": str(wav_dir),
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }, indent=2))
+    print(f"[calc-chunks] {model_name} | {playlist_tag} -> "
+          f"{len(names)} tracks, {int(offsets[-1])} chunks "
+          f"({time.time() - t0:.0f}s)")
+
+    chunks = [chunks_flat_norm[int(offsets[i]):int(offsets[i + 1])]
+              for i in range(len(names))]
+    return chunks, embeddings, list(names)
 
 
 def get_embeddings_all_layers(model_name, wav_dir, playlist_tag,
