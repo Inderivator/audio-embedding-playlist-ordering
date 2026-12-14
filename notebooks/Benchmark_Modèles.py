@@ -12,9 +12,9 @@
 #   - etiquetee (`Playlist_Test`) : sous-dossiers = genres, noms au format
 #     `genre__titre`. Donne kNN-genre / AUC-genre / matrice de confusion.
 #   - non etiquetee (`Party house`) : morceaux numerotes a plat, pas de
-#     `__`. Donne seq_corr / seq_kNN@1 / seq_kNN@5 (hypothese "numeros
-#     proches = sonorites proches"). La heatmap est triee par ordre
-#     numerique naturel.
+#     `__`. **Aucune metrique sequentielle n'est affichee** : l'ordre de
+#     tri manuel n'est PAS une verite (hypothese "numeros proches =
+#     sonorites proches" abandonnee). On juge a l'oreille via 7/7-B.
 # Le mode est detecte automatiquement par `benchmark_metrics`.
 #
 # Pipeline :
@@ -59,6 +59,12 @@ MODELS_TO_TEST = ["clap"]
 
 FORCE_RECOMPUTE = False             # True = recalcule les embeddings
 FREE_MODEL_AFTER_EMBED = True       # libere la RAM/VRAM apres chaque modele
+
+# Rappel : `Party house` n'a PAS de labels de genre et son ordre de tri
+# n'est PAS une verite (l'hypothese "numeros proches = sonorites proches"
+# est abandonnee). Les cellules 6, 6-C, 7-B n'affichent donc AUCUNE
+# metrique sequentielle pour cette playlist. Le jugement se fait a
+# l'oreille via les cellules 7 et 7-B.
 
 # Centrage + renorm L2 : calcule EN PLUS, jamais a la place. Le cache disque
 # reste brut => pas d'invalidation. Ce toggle choisit la version utilisee par
@@ -186,7 +192,8 @@ if not results:
 # %% Cellule 6 - Comparatif qualite : brut vs centre + L2 (mode auto)
 # Les colonnes affichees dependent de la playlist :
 #   - etiquetee    : kNN@1, kNN@5, AUC
-#   - non etiquetee: seq_corr, seq_kNN@1, seq_kNN@5
+#   - non etiquetee: **AUCUNE** (l'ordre de tri n'est pas une verite —
+#                    juger a l'oreille via cellules 7 et 7-B)
 # Les valeurs NaN sont rendues `--` (utile en mode mixte ou n trop petit).
 from benchmark_metrics import geometry_report
 
@@ -207,16 +214,17 @@ def _layer_label(name):
 
 
 def _mode_of(name):
-    return ("sequentiel" if "seq_corr" in summary[name]["raw"]
+    return ("unlabeled" if "seq_corr" in summary[name]["raw"]
             else "genre")
 
 
 def _columns(name):
-    """(cle, entete) des metriques a afficher pour ce modele."""
-    if _mode_of(name) == "sequentiel":
-        return [("seq_corr", "seq_corr"),
-                ("seq_knn@1", "seq_kNN@1"),
-                ("seq_knn@5", "seq_kNN@5")]
+    """(cle, entete) des metriques a afficher pour ce modele.
+
+    Playlist non etiquetee => aucune colonne (l'ordre de tri n'est PAS une
+    verite)."""
+    if _mode_of(name) == "unlabeled":
+        return []
     return [("knn@1", "kNN@1"),
             ("knn@5", "kNN@5"),
             ("auc", "AUC")]
@@ -233,48 +241,57 @@ def _fmt(x, width=10, prec=3):
 
 
 def _print_block(title, block):
-    print(f"\n=== {title} ===")
+    """Affiche les modeles qui ont des colonnes a afficher.
+
+    Retourne True si au moins une ligne a ete imprimee."""
+    rows = []
     for name in results:
-        r = results[name]
         cols = _columns(name)
+        if not cols:
+            continue
+        r = results[name]
         head = "".join(f"{h:>10s}" for _, h in cols)
         row = "".join(_fmt(block[name][k]) for k, _ in cols)
-        print(f"{name:22s} {_layer_label(name):>5s} "
-              f"{r['embeddings'].shape[0]:4d} "
-              f"{r['embeddings'].shape[1]:4d} {head}{row}")
+        rows.append(f"{name:22s} {_layer_label(name):>5s} "
+                    f"{r['embeddings'].shape[0]:4d} "
+                    f"{r['embeddings'].shape[1]:4d} {head}{row}")
+    if not rows:
+        return False
+    print(f"\n=== {title} ===")
+    for row in rows:
+        print(row)
+    return True
 
 
-_print_block("Comparatif (brut)", {n: summary[n]["raw"] for n in results})
-_print_block("Comparatif (centre + L2)",
-             {n: summary[n]["centered"] for n in results})
+_wrote_any = _print_block(
+    "Comparatif (brut)", {n: summary[n]["raw"] for n in results})
+_wrote_any |= _print_block(
+    "Comparatif (centre + L2)", {n: summary[n]["centered"] for n in results})
 
-print("\n=== Delta (centre - brut) ===")
-for name in results:
-    a = summary[name]["raw"]
-    b = summary[name]["centered"]
-    cols = _columns(name)
-    head = "".join(f"{'d_' + h:>10s}" for _, h in cols)
-    deltas = []
-    for k, _ in cols:
-        try:
-            va = float(a.get(k, float("nan")))
-            vb = float(b.get(k, float("nan")))
-            deltas.append(vb - va)
-        except (TypeError, ValueError):
-            deltas.append(float("nan"))
-    row = "".join(_fmt(d) for d in deltas)
-    print(f"{name:22s} {_layer_label(name):>5s} {head}{row}")
-
-_modes = {_mode_of(n) for n in results}
-if _modes == {"sequentiel"}:
-    print("\nNote : playlist SANS genres etiquetes.")
-    print("  - seq_corr   : Spearman sim vs -|i-j| (1.0 = parfait)")
-    print("  - seq_kNN@1/5: voisins a |i-j| <= 5 dans l'ordre numerique")
-elif _modes == {"genre"}:
-    print("\nNote : playlist etiquetee (genres detectes).")
+if _wrote_any:
+    print("\n=== Delta (centre - brut) ===")
+    for name in results:
+        cols = _columns(name)
+        if not cols:
+            continue
+        a = summary[name]["raw"]
+        b = summary[name]["centered"]
+        head = "".join(f"{'d_' + h:>10s}" for _, h in cols)
+        deltas = []
+        for k, _ in cols:
+            try:
+                va = float(a.get(k, float("nan")))
+                vb = float(b.get(k, float("nan")))
+                deltas.append(vb - va)
+            except (TypeError, ValueError):
+                deltas.append(float("nan"))
+        row = "".join(_fmt(d) for d in deltas)
+        print(f"{name:22s} {_layer_label(name):>5s} {head}{row}")
 else:
-    print("\nNote : modes mixtes dans `results` "
-          "(certains modeles sans labels, d'autres avec).")
+    print("\n=== Aucun comparatif avec metriques ===")
+    print("Playlist sans labels de genre : l'ordre de tri n'est PAS une")
+    print("verite. Utiliser les cellules 7 (heatmap + explorer) et 7-B")
+    print("(top paires) pour juger a l'oreille.")
 
 
 # %% Cellule 6-B - Blanchiment PCA / ZCA (aucun recalcul d'embeddings)
@@ -284,8 +301,7 @@ else:
 #
 # Metriques recalculees (mode auto par playlist) :
 #   - etiquetee    : kNN@1, kNN@5, AUC
-#   - non etiquetee: seq_corr, seq_kNN@1, seq_kNN@5, seq_auc
-#     (seq_auc = AUC "paires proches vs eloignees" a |i-j| <= WHITENING_W)
+#   - non etiquetee: **AUCUNE** (l'ordre de tri n'est pas une verite)
 from benchmark_metrics import whitening_report
 
 # PCA : None => min(n_tracks - 1, dim, 128). Un plafond est utile pour eviter
@@ -325,7 +341,8 @@ for name in results:
 # alpha-QE suive).
 #
 # La cellule affiche pour chaque pipeline :
-#   - les metriques du mode (sequentiel pour Party house, genre sinon)
+#   - les metriques du mode (genre uniquement ; playlist non etiquetee =>
+#     aucune metrique, juger a l'oreille via cellules 7/7-B)
 #   - le delta par rapport au baseline
 from benchmark_metrics import compute_sim, center_l2, geometry_report
 from graph_postprocess import (
@@ -458,18 +475,15 @@ for _name, _r in results.items():
 def _pp_mode_of(rep):
     if rep is None:
         return "n/a"
-    return "sequentiel" if "seq_corr" in rep else "genre"
+    return "unlabeled" if "seq_corr" in rep else "genre"
 
 
 def _pp_columns_for(mode):
-    if mode == "sequentiel":
-        return [("seq_corr", "seq_corr"),
-                ("seq_knn@1", "seq_kNN@1"),
-                ("seq_knn@5", "seq_kNN@5")]
     if mode == "genre":
         return [("knn@1", "kNN@1"),
                 ("knn@5", "kNN@5"),
                 ("auc", "AUC")]
+    # "unlabeled" ou "n/a" : aucune metrique (l'ordre n'est pas une verite)
     return []
 
 
@@ -492,8 +506,13 @@ for _name in results:
             break
     _cols = _pp_columns_for(_mode)
     if not _cols:
-        print(f"\n=== {_name} : aucune metrique exploitable "
-              f"(toutes les pipelines ont echoue).")
+        if _mode == "unlabeled":
+            print(f"\n=== {_name} : playlist sans labels de genre — "
+                  f"aucune metrique a afficher ===")
+            print("  -> juger a l'oreille via cellules 7 et 7-B.")
+        else:
+            print(f"\n=== {_name} : aucune metrique exploitable "
+                  f"(toutes les pipelines ont echoue).")
         continue
 
     print(f"\n=== {_name} ({_mode}) - post-processing "
@@ -539,7 +558,8 @@ print("Les hyperparametres sont en haut de la cellule (PP_*).")
 
 # %% Cellule 7 - Exploration visuelle (representation + post-processing)
 # Widgets : modele + reference + slider k. La heatmap s'adapte automa-
-# tiquement (tri par genre si labels presents, sinon numerique naturel).
+# tiquement (tri par genre si labels presents, sinon numerique naturel —
+# le tri est purement visuel, il n'affecte pas les sims).
 #
 # Representation : `SIM_VARIANT` (fallback `USE_CENTERED_SIM`).
 #   None / "raw" / "centered" / "pca" / "zca"
@@ -696,15 +716,12 @@ else:
 # (SIM_VARIANT + SIM_POSTPROC) de la cellule 2. Si SIM_POSTPROC contient
 # plusieurs variantes, chaque pipeline produit sa propre section.
 #
-#   - mode sequentiel : les top paires ont-elles un |i-j| petit ?
-#                        (si oui => le modele capte bien l'ordre manuel)
-#   - mode genre      : les top paires partagent-elles le meme genre ?
-#                        + precision@K affichee en bas.
+#   - mode etiquete   : `same genre?` + precision@K affichee en bas
+#   - mode non etiquete : `sim` + noms uniquement. **Aucune interpretation
+#     basee sur l'ordre de tri** (l'ordre n'est pas une verite).
 #
 # Reutilise `_sim_by_model_by_pp` de la cellule 7 si disponible ; sinon
 # recalcule localement (avec la meme logique post-processing).
-import re
-
 from IPython.display import display, HTML
 from benchmark_metrics import (
     get_sim_variant, compute_sim, center_l2,
@@ -715,7 +732,6 @@ from graph_postprocess import (
 
 TOPK_PAIRS = 25       # paires affichees par modele
 TOPK_MODEL = None     # None = tous les modeles ; sinon nom exact d'un modele
-TOPK_MIN_GAP = 0      # sequentiel : ignore |i-j| <= TOPK_MIN_GAP
 TOPK_PLOT = True      # ajoute un barplot horizontal par modele
 
 # --- Resolution de la representation ---
@@ -747,6 +763,7 @@ if _bad:
         f"(autorisées : {sorted(_VALID_PP_TOP)})")
 if not _pp_list_top:
     _pp_list_top = ["none"]
+
 
 # --- Reutilisation de la cellule 7 ou recalcul independant ---
 try:
@@ -809,11 +826,6 @@ except NameError:
         }
 
 
-def _nat_index(name):
-    m = re.search(r"(\d+)", str(name))
-    return int(m.group(1)) if m else None
-
-
 def _genre_of(name):
     s = str(name)
     return s.split("__", 1)[0] if "__" in s else None
@@ -822,7 +834,7 @@ def _genre_of(name):
 def _detect_mode_top(names):
     for n in names:
         if _genre_of(n) is None:
-            return "sequentiel"
+            return "unlabeled"
     return "genre"
 
 
@@ -831,15 +843,11 @@ def _short(s, n=42):
     return s if len(s) <= n else s[: n - 1] + "\u2026"
 
 
-def _top_pairs(sim, names, topk, min_gap=0):
+def _top_pairs(sim, names, topk):
     n = len(names)
-    nats = [_nat_index(x) for x in names]
     pairs = []
     for i in range(n):
         for j in range(i + 1, n):
-            if min_gap > 0 and nats[i] is not None and nats[j] is not None:
-                if abs(nats[i] - nats[j]) <= min_gap:
-                    continue
             pairs.append((float(sim[i, j]), i, j))
     pairs.sort(key=lambda t: -t[0])
     return pairs[:topk]
@@ -866,12 +874,12 @@ for _pp_cur in _pp_list_top:
         _names = _r["names"]
         _sim = _sim_by_model_top[_name]
         _mode = _detect_mode_top(_names)
-        _pairs = _top_pairs(_sim, _names, TOPK_PAIRS, TOPK_MIN_GAP)
+        _pairs = _top_pairs(_sim, _names, TOPK_PAIRS)
 
         print(f"\n=== {_name} ({_mode}) - top {TOPK_PAIRS} paires"
               f"{_pp_suffix} ===")
-        if _mode == "sequentiel":
-            print(f"{'#':>3s} {'sim':>7s} {'|i-j|':>6s}  "
+        if _mode == "unlabeled":
+            print(f"{'#':>3s} {'sim':>7s}  "
                   f"{'#i':>4s} {'#j':>4s}  morceau_i  /  morceau_j")
         else:
             print(f"{'#':>3s} {'sim':>7s} {'same':>4s}  "
@@ -879,11 +887,8 @@ for _pp_cur in _pp_list_top:
 
         _same = 0
         for _rank, (_s, _i, _j) in enumerate(_pairs, 1):
-            if _mode == "sequentiel":
-                _ii, _jj = _nat_index(_names[_i]), _nat_index(_names[_j])
-                _gap = (abs(_ii - _jj)
-                        if _ii is not None and _jj is not None else -1)
-                print(f"{_rank:3d} {_s:7.3f} {_gap:6d}  "
+            if _mode == "unlabeled":
+                print(f"{_rank:3d} {_s:7.3f}  "
                       f"{_i:4d} {_j:4d}  {_names[_i]}  /  {_names[_j]}")
             else:
                 _gi, _gj = _genre_of(_names[_i]), _genre_of(_names[_j])
@@ -1015,6 +1020,11 @@ print("       Decommenter ci-dessus pour les activer (playlist etiquetee).")
 # et en extrait toutes les couches. Le cache multi-layer est INDEPENDANT du
 # `layer` de `embed_cfg`.
 #
+# /!\ Rappel : pour une playlist SANS labels de genre (Party house), les
+#     rapports de sweep reposent sur des metriques sequentielles — donc
+#     sur l'ordre de tri, qui n'est PAS une verite. Interpreter avec
+#     prudence (ou ignorer).
+#
 # Modeles supportes : ceux exposes via des `hidden_states` de transformers
 # (mert_95m, mert_330m) ou via `model_zoo._embed_musicfm` (musicfm).
 # CLAP (HTSAT / Swin) n'est VOLONTAIREMENT PAS dans le sweep : ses hidden
@@ -1050,6 +1060,10 @@ for _name in SWEEP_TARGETS:
 # %% Cellule 10 - Visualisation du sweep (metriques vs layer)
 # Une figure par modele avec les series disponibles : kNN@1/@5/AUC en mode
 # etiquete, seq_corr/seq_kNN@1/seq_kNN@5 en mode numerique.
+#
+# /!\ En mode non etiquete (Party house), la figure repose sur des series
+#     sequentielles -> l'ordre de tri n'etant pas une verite, ces courbes
+#     sont a interpreter avec prudence (ne pas conclure sur leur base).
 from benchmark_metrics import plot_sweep_layers
 
 if "sweep_results" not in globals() or not sweep_results:
