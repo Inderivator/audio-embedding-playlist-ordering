@@ -1,111 +1,133 @@
-# Méthodologie
+# Methodology
 
-> **Statut :** partiel — les définitions de métriques sont établies ; le
-> schéma de pipeline et le détail par étape restent à illustrer.
+> **Status:** partial — metric definitions are settled; the pipeline diagram
+> and the step-by-step details still need to be illustrated.
 >
-> **Informations manquantes (à compléter plus tard) :**
-> - Diagramme de pipeline (SVG ou ASCII).
-> - Formules mathématiques des métriques.
-> - Hyperparamètres retenus (confirmés dans le code, à figer ici).
-> - Statut réel du blanchiment `whiten_pca` / `whiten_zca`.
+> **Missing information (to be completed later):**
+> - Pipeline diagram (SVG or ASCII).
+> - Mathematical formulas of the metrics.
+> - Retained hyperparameters (confirmed in the code, to be frozen here).
+> - Actual status of the `whiten_pca` / `whiten_zca` whitening.
 
-## Vue d'ensemble du pipeline
+## Pipeline overview
 
-Le pipeline comporte quatre phases :
+The pipeline has four phases:
 
-1. **Préparation audio** — conversion des morceaux en WAV (48 kHz par défaut
-   dans le code) et structuration en sous-dossiers de genres
-   (`data_prep.build_wavs`).
-2. **Extraction d'embeddings** — passage des WAV dans un modèle pré-entraîné,
-   avec cache disque (`model_zoo` et helpers `embed_clap` /
-   `compute_embeddings` de `Traitement_Playlist.py`).
-3. **Matrice de similarité** — similarité cosinus sur embeddings bruts
-   (`benchmark_metrics.compute_sim`), avec option de centrage + L2
+1. **Audio preparation** — convert tracks to WAV (48 kHz by default in the
+   code) and structure them into genre subfolders
+   (`data_prep.build_wavs`). *Genre subfolder structuring is only performed
+   for `playlist_test`* (see below).
+2. **Embedding extraction** — run the WAVs through a pre-trained model, with
+   a disk cache (`model_zoo` and the `embed_clap` / `compute_embeddings`
+   helpers of `Traitement_Playlist.py`).
+3. **Similarity matrix** — cosine similarity on raw embeddings
+   (`benchmark_metrics.compute_sim`), with an optional centering + L2 step
    (`benchmark_metrics.center_l2`).
-4. **Évaluation** — métriques de retrieval par genre (Regime A) et métriques
-   d'accord avec une référence d'ordre humain (Regime B).
+4. **Evaluation** — genre-retrieval metrics (Regime A) and metrics of
+   agreement with a human ordering reference (Regime B).
 
-> **À compléter :** ajouter un diagramme de pipeline et un paragraphe
-> décrivant chaque phase (entrées, sorties, artefacts disque).
+> **To be completed:** add a pipeline diagram and a paragraph describing each
+> phase (inputs, outputs, disk artifacts).
 
-## Préparation des données
+## Data preparation
 
-Le module `notebooks/data_prep.py` couvre la préparation :
+The `notebooks/data_prep.py` module covers data preparation:
 
-- `find_project_dir`, `selection_tag`, `parse_name`, `track_id` — localisation
-  du projet et nommage canonique des pistes.
-- `list_tracks`, `find_track` — inventaire des morceaux disponibles.
-- `convert_to_wav` — conversion (par défaut `sr=48000` dans la signature).
-- `build_wavs` — construit les WAV structurés par genre.
+- `find_project_dir`, `selection_tag`, `parse_name`, `track_id` — project
+  location and canonical track naming.
+- `list_tracks`, `find_track` — inventory of the available tracks.
+- `convert_to_wav` — conversion (default `sr=48000` in the signature).
+- `build_wavs` — builds the WAVs structured by genre.
 
-> **À compléter :** détailler le format de nommage (`track_id`), la
-> convention des sous-dossiers de genre, et les formats sources supportés
-> en entrée.
+### Genre subfolders — scope and purpose
 
-## Extraction d'embeddings
+Structuring the WAVs into genre subfolders is **only done for
+`playlist_test`**. It is not a general property of the pipeline: real
+playlists are not organized by genre, so the genre subfolders exist
+specifically to build a **labelled evaluation set**.
 
-Le module `notebooks/model_zoo.py` expose une façade commune :
+The purpose of this labelling is to measure the ability of the tested models
+to **discriminate between musical genres**. Consequently, every metric that
+relies on the genre label is only meaningful on a playlist sorted by
+genre subfolders — see “Metrics — Regime A (genre-labeled)” below.
 
-- `available_models` — liste des modèles disponibles.
-- `load_model` / `unload_model` — gestion mémoire (chargement / libération).
+> **To be completed:** detail the naming format (`track_id`), the convention
+> for genre subfolders (only for `playlist_test`), and the supported input
+> formats.
+
+## Embedding extraction
+
+The `notebooks/model_zoo.py` module exposes a common facade:
+
+- `available_models` — list of available models.
+- `load_model` / `unload_model` — memory management (load / release).
 - `_iter_chunks`, `_select_hidden`, `_musicfm_to_tensor`, `_extract_all_layers`
-  — utilitaires internes (chunking audio, sélection de couches).
-- `cache_dir`, `cache_dir_all_layers`, `cache_dir_chunks` — emplacements de
-  cache disque (embeddings raw, all-layers, chunks).
+  — internal helpers (audio chunking, layer selection).
+- `cache_dir`, `cache_dir_all_layers`, `cache_dir_chunks` — disk cache
+  locations (raw, all-layers, chunks).
 
-**Stratégie de cache :** le cache disque reste **brut** — le centrage est
-recalculé à la lecture, jamais stocké, ce qui rend le toggle
-`USE_CENTERED_SIM` non invalidant (cf. `notebooks/Documentation.md`).
+**Cache strategy:** the disk cache stays **raw** — centering is recomputed at
+read time and never stored, which makes the `USE_CENTERED_SIM` toggle
+non-invalidating (cf. `notebooks/Documentation.md`).
 
-> **À compléter :** tableau détaillé des modèles évalués et de leur
-> préprocessing (fenêtre audio, taux d'échantillonnage, longueur max,
-> pooling). Voir aussi le tableau « Modèles évalués » dans `results.md`.
+> **To be completed:** detailed table of the evaluated models and their
+> preprocessing (audio window, sample rate, max length, pooling). See also
+> the “Evaluated models” table in `results.md`.
 
-## Matrice de similarité
+## Similarity matrix
 
-- **Cosinus brut** — `benchmark_metrics.compute_sim(embeddings)`.
-- **Centrage + L2** — `benchmark_metrics.center_l2(embeddings)` : retire la
-  moyenne des embeddings, puis renormalise L2. Appliqué **en plus** du cosinus
-  brut, jamais à la place.
-- **Blanchiment (disponible dans le code, non utilisé comme référence)** —
-  `benchmark_metrics.whiten_pca` et `benchmark_metrics.whiten_zca`.
+- **Raw cosine** — `benchmark_metrics.compute_sim(embeddings)`.
+- **Centering + L2** — `benchmark_metrics.center_l2(embeddings)`: subtracts
+  the mean of the embeddings, then renormalizes with L2. Applied **in
+  addition to** raw cosine, never instead of it.
+- **Whitening (available in the code, not used as a reference)** —
+  `benchmark_metrics.whiten_pca` and `benchmark_metrics.whiten_zca`.
 
-> **À compléter :** préciser si `whiten_pca` / `whiten_zca` ont été évalués
-> et avec quels résultats.
+> **To be completed:** state whether `whiten_pca` / `whiten_zca` were
+> evaluated and with what results.
 
-## Métriques — Regime A (genre-labeled)
+## Metrics — Regime A (genre-labeled)
 
-Implémentées dans `notebooks/benchmark_metrics.py` :
+> **Applicability:** these metrics require a playlist sorted by genre
+> subfolders, i.e. **`playlist_test`** only. They are meaningless on real
+> playlists (which have no genre labels). In particular, the confusion
+> matrix, the AUC and the similarity heatmap are only relevant in this
+> setting.
 
-- **`kNN@1`, `kNN@5`** — `knn_same_genre(labels, sim, k)` : proportion de
-  voisins parmi les k plus proches qui partagent le genre du morceau requête.
-- **`AUC`** — `auc_same_genre(labels, sim)` : séparabilité globale (classe
-  « même genre » vs « genre différent ») sur l'ensemble des paires de cosinus.
-- Utilitaires associés : `confusion_matrix`, `plot_heatmap`,
-  `neighbors_widget` (inspection des voisins), `sequential_report`,
-  `sequential_auc`.
+Implemented in `notebooks/benchmark_metrics.py`:
 
-## Métriques — Regime B (human-reference)
+- **`kNN@1`, `kNN@5`** — `knn_same_genre(labels, sim, k)`: proportion of
+  the k nearest neighbours that share the query track’s genre.
+- **`AUC`** — `auc_same_genre(labels, sim)`: global separability
+  (“same genre” class vs “different genre”) over all cosine pairs.
+- **`confusion_matrix(labels, sim)`** — per-genre pair counts (same-genre
+  vs cross-genre); only meaningful with genre subfolders.
+- **`plot_heatmap(names, sim)`** — similarity heatmap; readable only when
+  tracks are ordered by genre subfolders (blocks reveal genre structure).
+- Associated helpers: `neighbors_widget` (neighbour inspection),
+  `sequential_report`, `sequential_auc`.
 
-Implémentées dans `notebooks/Traitement_Playlist.py` :
+## Metrics — Regime B (human-reference)
 
-- **`mean_consecutive_cost(order, sim)`** — similarité moyenne entre morceaux
-  consécutifs de l'ordre fourni.
-- **`knn_preservation(order, sim, k, w)`** — préservation de la structure kNN
-  du modèle par rapport à l'ordre humain.
-- **`permutation_null(sim, order_size, n_perm, seed, k, w)`** — baseline
-  statistique (permutations) pour la significativité du coût consécutif.
+Implemented in `notebooks/Traitement_Playlist.py`:
 
-> **À compléter :** formaliser chaque métrique (formules) et figer les
-> hyperparamètres retenus (les signatures du code montrent des défauts
-> `k=5`, `w=5`, `n_perm=1000`, `seed=0` — à confirmer).
+- **`mean_consecutive_cost(order, sim)`** — mean similarity between
+  consecutive tracks of the provided order.
+- **`knn_preservation(order, sim, k, w)`** — preservation of the model’s kNN
+  structure relative to the human order.
+- **`permutation_null(sim, order_size, n_perm, seed, k, w)`** — statistical
+  baseline (permutations) for the significance of the consecutive cost.
 
-## Normalisation `center_l2` — intuition
+> **To be completed:** formalize each metric (formulas) and freeze the
+> retained hyperparameters (the code signatures show defaults `k=5`, `w=5`,
+> `n_perm=1000`, `seed=0` — to be confirmed).
 
-> Les embeddings pré-entraînés sont souvent **anisotropes** (tous concentrés
-> dans un cône de la sphère unité), ce qui fait que le cosinus entre deux
-> morceaux quelconques reste artificiellement élevé. Retirer la moyenne puis
-> renormaliser ré-étale les vecteurs autour de l'origine et « rend » au
-> cosinus son pouvoir discriminant sur la direction propre de la playlist.
+## `center_l2` normalization — intuition
 
-(Cf. `notebooks/Documentation.md` — section « Normalisation `center_l2` ».)
+> Pre-trained embeddings are often **anisotropic** (all concentrated in a
+> cone of the unit sphere), so the cosine between two arbitrary tracks
+> remains artificially high. Subtracting the mean and then renormalizing
+> re-spreads the vectors around the origin and “gives back” to the cosine
+> its discriminating power on the playlist’s own direction.
+
+(Cf. `notebooks/Documentation.md` — section “Normalisation `center_l2`”.)
