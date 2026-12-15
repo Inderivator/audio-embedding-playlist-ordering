@@ -10,3 +10,6 @@ data/manifest.csv
 .DS_Store
 .aider*
 .env
+
+# Local assistant context — never committed
+AGENTS.md
