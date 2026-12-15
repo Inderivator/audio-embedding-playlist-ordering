@@ -1,43 +1,43 @@
 # Datasets
 
-> **Statut :** partiel — les datasets sont décrits, la reconstitution via
-> `data_prep` reste à documenter.
+> **Status:** partial — the datasets are described; reconstruction via
+> `data_prep` remains to be documented.
 >
-> **Informations manquantes (à compléter plus tard) :**
-> - Comment reconstituer un dataset compatible via `data_prep`.
-> - Formats sources acceptés, arborescence attendue.
-> - Détail du nommage (numérotation) de `Party House`.
-> - Mention légale (copyright + taille) — déjà signalée mais à formaliser.
+> **Missing information (to be completed later):**
+> - How to reconstruct a compatible dataset via `data_prep`.
+> - Accepted source formats, expected directory layout.
+> - Details of the naming (numbering) of `Party House`.
+> - Legal mention (copyright + size) — already flagged but to be formalized.
 
-## Vue d'ensemble
+## Overview
 
-| Playlist | Taille | Labels de référence | Rôle |
+| Playlist | Size | Reference labels | Role |
 |---|---|---|---|
-| `Playlist_Test` | 60 morceaux (6 genres × 10) | Genre (sous-dossier) | Benchmark coarse-grained. Contient plusieurs morceaux d'un même artiste dans des sous-dossiers différents, pour sonder la similarité « signature d'artiste ». |
-| `Party House` | 382 morceaux | **Ordre humain** (numérotation dans les noms de fichiers) | Benchmark fine-grained. Ordonné manuellement par « vibe » ; utilisé comme **référence qualitative et baseline de comparaison relative**, pas comme vérité terrain (cf. `evaluation_protocol.md` — section « La référence humaine et ses limites »). |
+| `Playlist_Test` | 60 tracks (6 genres × 10) | Genre (subfolder) | Coarse-grained benchmark. Built with six distinct genres to measure the models' ability to **discriminate between genres**. Some subfolders contain several tracks by the **same artist**, to probe “artist signature” similarity. |
+| `Party House` | 382 tracks | **Human order** (numbering in the file names) | Fine-grained benchmark. Manually ordered by the author and restricted to **at most 3-4 house subgenres**; used as a **qualitative reference and relative comparison baseline**, not as ground truth (cf. `evaluation_protocol.md` — section “The human reference and its limits”). |
 
 ## Distribution
 
-Les fichiers audio **ne sont pas distribués** avec ce dépôt, pour des
-raisons de copyright et de taille.
+The audio files **are not distributed** with this repository, for copyright
+and size reasons.
 
-> **À compléter :** expliquer comment reconstituer un dataset compatible via
-> le module `data_prep` (`notebooks/data_prep.py`).
+> **To be completed:** explain how to reconstruct a compatible dataset via
+> the `data_prep` module (`notebooks/data_prep.py`).
 
-## Reconstitution via `data_prep`
+## Reconstruction via `data_prep`
 
-Le module `notebooks/data_prep.py` expose les primitives suivantes, à
-enchaîner pour reconstruire les WAV attendus :
+The `notebooks/data_prep.py` module exposes the following primitives, to be
+chained to rebuild the expected WAVs:
 
-- `find_project_dir(name)` — localise la racine du projet.
-- `selection_tag(playlist_name, subdirs)` — nom canonique / tag de sélection.
-- `parse_name(name)` — parse un nom de fichier source.
-- `find_track(query, names)` — retrouve un morceau par requête.
-- `convert_to_wav(input_path, output_path, sr=48000)` — conversion audio.
-- `track_id(genre, stem)` — identifiant canonique d'une piste.
-- `list_tracks(input_dir, subdirs=())` — inventaire des morceaux.
-- `build_wavs(input_dir, wav_dir, subdirs=())` — construit les WAV structurés.
+- `find_project_dir(name)` — locates the project root.
+- `selection_tag(playlist_name, subdirs)` — canonical name / selection tag.
+- `parse_name(name)` — parses a source file name.
+- `find_track(query, names)` — finds a track by query.
+- `convert_to_wav(input_path, output_path, sr=48000)` — audio conversion.
+- `track_id(genre, stem)` — canonical track identifier.
+- `list_tracks(input_dir, subdirs=())` — track inventory.
+- `build_wavs(input_dir, wav_dir, subdirs=())` — builds the structured WAVs.
 
-> **À compléter :** décrire la procédure de bout en bout (arborescence
-> source → appel `build_wavs` → arborescence WAV cible), ainsi que les
-> formats audio supportés en entrée et le nommage attendu des fichiers.
+> **To be completed:** describe the end-to-end procedure (source tree →
+> `build_wavs` call → target WAV tree), as well as the supported input audio
+> formats and the expected file naming.

@@ -1,83 +1,92 @@
-# Protocole d'évaluation
+# Evaluation protocol
 
-> **Statut :** partiel — la philosophie est posée, le protocole d'écoute
-> effectif et ses conclusions restent à documenter.
+> **Status:** partial — the philosophy is set; the actual listening protocol
+> and its conclusions remain to be documented.
 >
-> **Informations manquantes (à compléter plus tard) :**
-> - Protocole d'écoute réellement utilisé (modèles auditionnés, ordre, blind
->   ou AB).
-> - Conclusions qualitatives tirées de l'écoute.
-> - Découpage et justification des régimes (Regime A / Regime B).
+> **Missing information (to be completed later):**
+> - Actual listening protocol used (models auditioned, order, blind or AB).
+> - Qualitative conclusions drawn from listening.
+> - Splitting and rationale of the regimes (Regime A / Regime B).
 
-## Pourquoi deux régimes
+## Why two regimes
 
-L'évaluation se fait sous deux régimes complémentaires :
+Evaluation is carried out under two complementary regimes:
 
-- **Regime A — genre-labeled (`Playlist_Test`)** : le signal est **coarse**.
-  Il permet de départager les modèles sur une tâche de retrieval standard,
-  mais ne suffit pas à juger la similarité « vibe » fine.
-- **Regime B — human-reference (`Party House`)** : le signal est une
-  **estimation** de la fine-grained similarity, supportée par une
-  playlist ordonnée à la main. C'est le régime qui vise la tâche cible,
-  mais sa référence humaine n'est pas une vérité terrain.
+- **Regime A — genre-labeled (`Playlist_Test`)**: the signal is **coarse**.
+  It ranks models on a standard retrieval task, but is not enough to judge
+  fine-grained “vibe” similarity.
+- **Regime B — human-reference (`Party House`)**: the signal is an
+  **estimate** of fine-grained similarity, supported by a manually ordered
+  playlist. It targets the actual task, but its human reference is not
+  ground truth.
 
 ## Regime A — Genre-labeled (`Playlist_Test`)
 
-Métriques (voir `methodology.md` et `results.md`) :
+`Playlist_Test` is built from **six distinct genres** (one subfolder per
+genre) to measure the ability of the tested models to **discriminate between
+genres**. This capability matters when a playlist contains many different
+genres: the models must be able to separate them before ordering them by
+vibe.
+
+In some subfolders, several tracks by the **same artist** are included, to
+probe the ability of the models to recognise an **artist signature**.
+
+Metrics (see `methodology.md` and `results.md`):
 
 - `kNN@1`, `kNN@5` — same-genre retrieval.
-- `AUC` — same-genre separability sur toutes les paires.
-- **À compléter :** reste des métriques et éventuelle analyse par artiste
-  (le README mentionne la présence de plusieurs morceaux d'un même artiste
-  dans des sous-dossiers différents, pour sonder la similarité
-  « signature d'artiste »).
+- `AUC` — same-genre separability across all pairs.
+- **To be completed:** remaining metrics and any artist-level analysis
+  (see the multi-track-per-artist setup described above).
 
 ## Regime B — Human-reference (`Party House`)
 
-La référence est un jugement humain, donc l'évaluation primaire est
-**basée sur l'écoute** : les ordres produits par chaque modèle sont
-auditionnés transition par transition, et on compare par l'oreille la
-capacité des modèles à ordonner par « vibe ». C'est, selon le README, la
-seule mesure du concept cible jugée fiable.
+`Party House` is a **manually ordered** playlist restricted to **at most
+3-4 house subgenres**. This narrow scope defines a **fine-grained**
+evaluation: the tracks can closely resemble each other, so the regime tests
+whether the models capture the subtleties that separate these subgenres.
 
-Pour appuyer cette comparaison par un signal reproductible **relatif**, on
-calcule les indicateurs suivants contre l'ordre manuel :
+As the reference is a human judgement, the primary evaluation is
+**listening-based**: the orderings produced by each model are auditioned
+transition by transition, and the ability of the models to order by “vibe”
+is compared by ear. According to the README, this is the only reliable
+measure of the target concept.
 
-- `mean_consecutive_cost` — similarité moyenne entre morceaux consécutifs.
-- `knn_preservation` — préservation relative de la structure kNN du modèle
-  face à l'ordre humain.
-- `permutation_null` — baseline statistique (permutations) pour la
-  significativité du coût consécutif.
+To back this comparison with a **relative**, reproducible signal, the
+following indicators are computed against the manual order:
 
-Ces indicateurs mesurent l'**accord avec un ordre particulier**, qui n'est
-pas la vérité terrain ; leur rôle est de classer les modèles entre eux en
-amont et en accompagnement de la comparaison par l'oreille.
+- `mean_consecutive_cost` — mean similarity between consecutive tracks.
+- `knn_preservation` — relative preservation of the model’s kNN structure
+  with respect to the human order.
+- `permutation_null` — statistical baseline (permutations) for the
+  significance of the consecutive cost.
 
-> **À compléter :** rédiger le protocole d'écoute effectivement utilisé
-> (quels modèles, dans quel ordre, blind ou comparaison AB) et rapporter les
-> conclusions qualitatives auxquelles il a conduit.
+These indicators measure **agreement with one particular order**, which is
+not ground truth; their role is to rank models relative to each other,
+ahead of and alongside the listening comparison.
 
-## La référence humaine et ses limites
+> **To be completed:** write up the actual listening protocol (which models,
+> in what order, blind or AB comparison) and report the qualitative
+> conclusions it led to.
 
-(Extrait de `README.md`, à conserver comme garde-fou méthodologique.)
+## The human reference and its limits
 
-> Pour le second benchmark (`Party House`), je dispose d'une playlist
-> ordonnée manuellement. Elle est utile comme **référence qualitative**,
-> mais ce n'est pas une vérité terrain : ma manière d'ordonner n'est pas une
-> réponse absolue, et des ordres plus pertinents existent très
-> probablement. Je ne la traite donc pas comme une cible mesurable à
-> reproduire. Le seul juge fiable de « même vibe » est humain : écouter les
-> transitions et comparer la manière dont chaque modèle candidat ordonne une
-> playlist. Les indicateurs quantitatifs calculés contre mon ordre ne servent
-> que de signal **relatif** *entre* modèles, en support de la comparaison par
-> l'oreille, jamais de verdict à eux seuls.
+(Excerpt from `README.md`, kept as a methodological safeguard.)
 
-## Petits errors compound (hypothèse de travail)
+> For the second benchmark (`Party House`), I have a manually ordered
+> playlist. It is useful as a **qualitative reference**, but it is not
+> ground truth: the way I order is not an absolute answer, and more relevant
+> orders very probably exist. I therefore do not treat it as a measurable
+> target to reproduce. The only reliable judge of “same vibe” is human:
+> listen to the transitions and compare how each candidate model orders a
+> playlist. The quantitative indicators computed against my order are only
+> a **relative** signal *between* models, in support of the listening
+> comparison, never a verdict on their own.
 
-> La tâche est difficile parce que les erreurs ne sont pas isolées : un
-> mauvais jugement de similarité a un effet direct sur l'ordre, et un lien
-> erroné entre deux morceaux peut se propager le long de la séquence. Mon
-> intuition de travail est que ces erreurs se composent (« snowball ») —
-> hypothèse non démontrée — ce qui fait de la qualité de la métrique de
-> similarité sous-jacente le goulot d'étranglement critique de tout le
-> projet.
+## Small errors compound (working hypothesis)
+
+> The task is hard because errors are not isolated: a bad similarity
+> judgement has a direct effect on the order, and a wrong link between two
+> tracks can propagate along the sequence. My working intuition is that
+> these errors compound (“snowball”) — an unproven hypothesis — which makes
+> the quality of the underlying similarity metric the critical bottleneck
+> of the whole project.
