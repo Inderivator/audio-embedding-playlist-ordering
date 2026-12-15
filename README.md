@@ -21,7 +21,6 @@ informations encore manquantes y sont explicitement marquées par un bloc
 | `datasets.md` | Datasets + reconstitution via `data_prep` | partiel |
 | `results.md` | Résultats complets, sweeps de couche, deltas | **complet** (migré de `notebooks/Documentation.md`) |
 | `case_study_larger_clap.md` | Étude de cas — rejet de `larger_clap_music` | **complet** |
-| `cv_highlights.md` | Bullets prêts-à-l'emploi pour CV / candidature R&D IA | brouillon |
 
 ## Statut par document — ce qui reste à faire
 
@@ -38,8 +37,6 @@ informations encore manquantes y sont explicitement marquées par un bloc
   d'accord d'ordre.
 - **`case_study_larger_clap.md`** — réconcilier « 7 hypothèses » (texte du
   README) avec les 5 lignes du tableau.
-- **`cv_highlights.md`** — chiffrer (nombre de modèles, d'expériences),
-  ajouter version française.
 
 ## Conventions
 
