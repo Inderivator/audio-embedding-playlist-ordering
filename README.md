@@ -5,8 +5,6 @@
 
 **Status:** Work in progress — currently in the experimentation phase.
 
-**todo:** confirm title and tagline (the current version is a proposal).
-
 ---
 
 ## TL;DR
