@@ -11,5 +11,6 @@ data/manifest.csv
 .aider*
 .env
 
-# Local assistant context — never committed
+# Local context — never committed
 AGENTS.md
+notebooks/Context.md
