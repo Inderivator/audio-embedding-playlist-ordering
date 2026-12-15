@@ -10,6 +10,8 @@ project, and it is deliberately **not committed** (see `.gitignore`).
 - **Code**: variable names, function names, docstrings, and inline comments in
   **English**.
 - **Documentation**: READMEs, design notes, and any multi-line docs in **English**.
+- **Chat replies**: AI assistants must reply to the user in **French**, even though
+  commits, code, and documentation remain in **English**.
 
 ## Engineering standards
 
