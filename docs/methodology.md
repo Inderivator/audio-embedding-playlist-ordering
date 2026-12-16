@@ -2,14 +2,19 @@
 
 > **Status:** complete for the current scope — data preparation, embedding
 > extraction, similarity matrix, Regime A metric formulas, and retained
-> evaluation hyperparameters are documented.
+> evaluation hyperparameters.
+>
+> **Single-owner map:** dataset descriptions and reconstruction →
+> `docs/datasets.md`; evaluation protocol (human reference) →
+> `docs/evaluation_protocol.md`; scores and the final evaluated-model table →
+> `docs/results.md`. This document owns the pipeline and the metric formulas.
 
 ## Pipeline overview
 
 The pipeline has four phases; the disk artifacts of each phase are shown in
 the diagram below.
 
-    playlist source folder (organised in genre subfolders for playlist_test)
+    playlist source folder (organised in genre subfolders for Playlist_Test)
             │
             ▼  data_prep.ensure_wavs / build_wavs  (ffmpeg, mono, 48 kHz)
     data/wav/<playlist>__<selection>/<genre>__<stem>.wav
@@ -24,7 +29,7 @@ the diagram below.
             ├─ optional: benchmark_metrics.center_l2 (recomputed at read time, never cached)
             ▼
     evaluation
-      • Regime A (genre-labelled, playlist_test only): kNN@1/5, AUC, confusion, heatmap
+      • Regime A (genre-labelled, Playlist_Test only): kNN@1/5, AUC, confusion, heatmap
       • reference: human listening on pairwise similarities
 
 Each phase in detail:
@@ -34,10 +39,10 @@ Each phase in detail:
    signature). The genre label comes from the source subfolder name and is
    carried into the output filename (`<genre>__<stem>.wav`); the output
    directory is flat. *Genre-labelled source subfolders are only present
-   for `playlist_test`* (see below). Input: playlist folder (optionally a
-   subselection of subfolders); supported formats `.mp3`, `.m4a`, `.wav`,
-   `.flac`, `.aac`. Output: `data/wav/<tag>/<genre>__<stem>.wav`, where
-   `tag` is produced by `selection_tag`.
+   for `Playlist_Test`* (see `docs/datasets.md`). Input: playlist folder
+   (optionally a subselection of subfolders); output:
+   `data/wav/<tag>/<genre>__<stem>.wav`, where `tag` is produced by
+   `selection_tag`.
 2. **Embedding extraction** — `model_zoo.get_embeddings(model, wav_dir,
    tag)` runs the WAVs through a pre-trained model and writes a disk cache.
    Input: the WAV directory + `playlist_tag`. Output:
@@ -49,13 +54,15 @@ Each phase in detail:
    cosine), with an optional `center_l2` step that is recomputed at read
    time and never cached.
 4. **Evaluation** — genre-retrieval metrics (Regime A), meaningful only on
-   the genre-labelled `playlist_test` set, plus **human listening on
+   the genre-labelled `Playlist_Test` set, plus **human listening on
    similarities**, the reference evaluation of the tool's actual purpose
    (see `docs/evaluation_protocol.md`).
 
 ## Data preparation
 
-The `notebooks/data_prep.py` module covers data preparation:
+The `notebooks/data_prep.py` module covers data preparation; this section is
+the single reference for its API and conventions (dataset inputs and the
+reconstruction recipe live in `docs/datasets.md`).
 
 - `find_project_dir`, `selection_tag`, `parse_name`, `track_id` — project
   location and canonical track naming.
@@ -63,7 +70,15 @@ The `notebooks/data_prep.py` module covers data preparation:
 - `convert_to_wav` — conversion (default `sr=48000` in the signature).
 - `build_wavs` — builds the WAVs, labelled by genre.
 - `ensure_wavs` — high-level entry point: locates the playlist folder,
-  converts the selection, and returns `(wav_dir, tag)`.
+  converts the selection, and returns `(wav_dir, tag)`. It is exactly the
+  composition of:
+  1. `input_dir = find_project_dir(playlist_name)`
+  2. `tag = selection_tag(playlist_name, subdirs)`
+  3. `build_wavs(input_dir, WAV_ROOT / tag, subdirs)` which itself:
+     - calls `list_tracks(input_dir, subdirs)` → `[(path, genre), ...]`
+     - derives `tid = track_id(genre, src.stem)` for each track
+     - calls `convert_to_wav(src, wav_dir / f"{tid}.wav")`
+  4. returns `(WAV_ROOT / tag, tag)`.
 
 ### Genre labels — scope and purpose
 
@@ -74,9 +89,10 @@ output WAV filename (`<genre>__<stem>.wav`); the output directory itself is
 flat (`data/wav/<tag>/`).
 
 Organizing the source playlist into genre subfolders is **only done for
-`playlist_test`**. It is not a general property of the pipeline: real
+`Playlist_Test`**. It is not a general property of the pipeline: real
 playlists are not organized by genre, so the genre subfolders exist
-specifically to build a **labelled evaluation set**.
+specifically to build a **labelled evaluation set** (cf.
+`docs/datasets.md`).
 
 The purpose of this labelling is to measure the ability of the tested models
 to **discriminate between musical genres**. Consequently, every metric that
@@ -88,11 +104,15 @@ genre subfolders — see “Metrics — Regime A (genre-labeled)” below.
 - **Selection tag** — `selection_tag(playlist_name, subdirs)` returns
   `<playlist>__all` when no subfolder is restricted, otherwise
   `<playlist>__<sub1>-<sub2>-...` (subfolders sorted). The tag names the
-  output directory `data/wav/<tag>/` (`WAV_ROOT = Path("data/wav")`) and
-  acts as the cache key shared with `model_zoo.get_embeddings`.
+  output directory `data/wav/<tag>/` (`WAV_ROOT = Path("data/wav")`,
+  **relative to the working directory**) and acts as the cache key shared
+  with `model_zoo.get_embeddings`.
 - **Track id** — `track_id(genre, stem)` returns `<genre>__<stem>`; the WAV
-  is written to `data/wav/<tag>/<genre>__<stem>.wav`. `parse_name` is the
-  inverse: it splits on the first `__` into `(genre, title)`.
+  is written to `data/wav/<tag>/<genre>__<stem>.wav` (one file per track).
+  `parse_name` is the inverse: it splits on the first `__` into
+  `(genre, title)`, so a title containing `__` is still decoded correctly.
+  The `stem` is copied **verbatim** into the id: `data_prep` never interprets
+  it (no numbering parsing, no validation).
 - **Track lookup** — `find_track(query, names)` accepts an exact track id or
   a case-insensitive fragment, and raises `ValueError` on ambiguity or no
   match.
@@ -106,6 +126,22 @@ genre subfolders — see “Metrics — Regime A (genre-labeled)” below.
   subfolder does not exist; `ensure_wavs` raises `FileNotFoundError` if the
   playlist folder cannot be located; `build_wavs` prints a message and
   returns an empty list when no audio file matches the selection.
+
+### Ordering and reproducibility
+
+`list_tracks` iterates subfolders in `sorted()` (alphabetical) order and files
+in `sorted()` order on the `Path` objects, i.e. **lexicographic on the file
+name**. This ordering serves **reproducibility only**: it freezes the
+track-index ↔ file correspondence so that names, cached embeddings and
+similarity matrices stay aligned from one run (or machine) to the next. It
+carries **no semantic meaning** and is not an attempt to reproduce any
+author's personal ordering (dataset-specific consequences in
+`docs/datasets.md`).
+
+Downstream code that needs a different presentation order may re-sort the
+names for readability (e.g. `natural_key` / `sorted_index` in
+`notebooks/benchmark_metrics.py`). That is a display choice: the permutation
+must never feed a metric, only a plot.
 
 ## Embedding extraction
 
@@ -173,7 +209,7 @@ are shared. Note that the `pool` key of `embed_cfg` is retained for cache-key
 clarity but is not read by any embedder — the actual CLAP pooling is
 `clap_pool` in `model_kwargs`.
 
-See also the “Evaluated models” table in `results.md` for the models
+See also the “Evaluated models” table in `docs/results.md` for the models
 actually evaluated with their final scores.
 
 **Cache strategy:** the disk cache stays **raw** — centering is recomputed at
@@ -206,7 +242,7 @@ changing an evaluation parameter never invalidates an embedding cache.
 ## Metrics — Regime A (genre-labeled)
 
 > **Applicability:** these metrics require a playlist sorted by genre
-> subfolders, i.e. **`playlist_test`** only. They are meaningless on real
+> subfolders, i.e. **`Playlist_Test`** only. They are meaningless on real
 > playlists (which have no genre labels). In particular, the confusion
 > matrix, the AUC and the similarity heatmap are only relevant in this
 > setting.
@@ -214,7 +250,7 @@ changing an evaluation parameter never invalidates an embedding cache.
 > **Guard:** all three metrics share the same applicability check,
 > `benchmark_metrics.has_genre_labels(names)`, which requires **at least
 > two distinct non-empty genres**. On an unlabeled playlist (e.g.
-> `Party house`) or a single-genre playlist, the metric functions return
+> `Party House`) or a single-genre playlist, the metric functions return
 > `NaN`/`{}` and the report skips them; evaluation then falls back to
 > human listening (see `docs/evaluation_protocol.md`).
 
@@ -319,8 +355,8 @@ deliberately excluded from the evaluation protocol.
 The reference evaluation is **human listening on pairwise similarities**:
 a listener judges whether the retrieved neighbours — and the ordering built
 from them — are relevant, with no reference order involved. This is the
-criterion that matters for the real use case; its protocol is described in
-`docs/evaluation_protocol.md`.
+criterion that matters for the real use case; the protocol and its limits are
+described in `docs/evaluation_protocol.md`.
 
 ## `center_l2` normalization — intuition
 
