@@ -18,15 +18,15 @@ The pipeline has four phases:
    (`data_prep.build_wavs`). *Genre subfolder structuring is only performed
    for `playlist_test`* (see below).
 2. **Embedding extraction** — run the WAVs through a pre-trained model, with
-   a disk cache (`model_zoo` and the `embed_clap` / `compute_embeddings`
-   helpers of `Traitement_Playlist.py`).
+   a disk cache (`model_zoo.get_embeddings`, driven by the model facade
+   `available_models` / `load_model` / `unload_model`).
 3. **Similarity matrix** — cosine similarity on raw embeddings
    (`benchmark_metrics.compute_sim`), with an optional centering + L2 step
    (`benchmark_metrics.center_l2`).
 4. **Evaluation** — genre-retrieval metrics (Regime A), meaningful only on
    the genre-labelled `playlist_test` set, plus **human listening on
-   similarities**, which is the only fully coherent test of the tool's
-   actual purpose (see `docs/evaluation_protocol.md`).
+   similarities**, the reference evaluation of the tool's actual purpose
+   (see `docs/evaluation_protocol.md`).
 
 > **To be completed:** add a pipeline diagram and a paragraph describing each
 > phase (inputs, outputs, disk artifacts).
@@ -106,25 +106,23 @@ Implemented in `notebooks/benchmark_metrics.py`:
   vs cross-genre); only meaningful with genre subfolders.
 - **`plot_heatmap(names, sim)`** — similarity heatmap; readable only when
   tracks are ordered by genre subfolders (blocks reveal genre structure).
-- Associated helpers: `neighbors_widget` (neighbour inspection),
-  `sequential_report`, `sequential_auc`.
+- Associated helper: `neighbors_widget` (interactive neighbour inspection).
 
 ## Evaluation — human listening (reference)
 
-There is **no order-based metric reference** in this project.
-`notebooks/Traitement_Playlist.py` is the **first prototype** written to get
-an idea of what a playlist sorter could produce; only CLAP was evaluated with
-it. The orderings it produced (e.g. the “party house” playlist) are **one
-person's listening preferences**, not a general ground truth, so the
-order-comparison helpers kept in that file — `mean_consecutive_cost`,
-`knn_preservation`, `permutation_null` — are **deprecated** and must not be
-used as evaluation metrics: they measure agreement with an arbitrary
-reference ordering rather than the quality of the similarity model itself.
+Genre metrics (Regime A) quantify one specific property — the ability of a
+model to separate genres — on a purpose-built labelled set. They are **not**
+the evaluation of the tool's actual purpose, which is playlist ordering.
+A track ordering is subjective by nature: there is no general ground truth
+to compare a proposed ordering against, and any metric based on agreement
+with a reference ordering would measure one listener's preferences rather
+than the quality of the similarity model. Such metrics are therefore
+deliberately excluded from the evaluation protocol.
 
-The most coherent test is **human listening on pairwise similarities**: a
-listener judges whether the retrieved neighbours (and the proposed ordering)
-are relevant, with no reference order involved. This is the evaluation that
-matters for the actual use case, and its protocol is described in
+The reference evaluation is **human listening on pairwise similarities**:
+a listener judges whether the retrieved neighbours — and the ordering built
+from them — are relevant, with no reference order involved. This is the
+criterion that matters for the real use case; its protocol is described in
 `docs/evaluation_protocol.md`.
 
 ## `center_l2` normalization — intuition
