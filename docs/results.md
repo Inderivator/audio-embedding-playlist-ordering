@@ -4,21 +4,11 @@
 > **genre-separability proxy**. The 382-track fine-grained playlist has been
 > evaluated on `clap` only, **by ear**, and is not conclusive.
 >
-> **Scope warning — no model selected.** Two playlists have been probed:
->
-> - **`Playlist_Test`** (60 tracks, 6 genres): all models scored on
->   **genre-separability** proxies. This measures genre separation, not the
->   target (vibe / mood ordering).
-> - **382-track fine-grained playlist** (same-genre, mood-driven): no genre
->   labels, so no automatic metric could be computed. `clap` orderings were
->   auditioned **by ear** and the result is **not convincing**: only ~1 track
->   in 4 had a satisfactory kNN@1, and kNN@2–5 showed inconsistencies. The
->   other models have not been run on it yet.
->
-> **No model has been selected.** The genre-separability tables below only
-> describe genre separation; see "What these metrics do and do not measure".
-> Listening-based comparison of the orderings (primary criterion per
-> `docs/evaluation_protocol.md`) is still required.
+> **Scope warning — no model selected.** `Playlist_Test` scores measure
+> **genre separability** only, a proxy for — not a measure of — the target
+> (vibe / mood ordering); see "What these metrics do and do not measure" below.
+> **No model has been selected**: the listening-based comparison (primary
+> criterion, `docs/evaluation_protocol.md`) is still required.
 >
 > **Next step (see `README.md`):** the other models (`mert_95m`, `mert_330m`,
 > `muq_large`, `musicfm`) are more expensive than `clap`; the local machine has
@@ -28,8 +18,8 @@
 > - Reconcile the gap: `README.md` marks `clap` centered kNN@1 = **todo**,
 >   while this document reports 0.933.
 > - Add a Regime B (`Party House`) section with the order-agreement indicators
->   (`mean_consecutive_cost`, `knn_preservation`, `permutation_null`) — not
->   present here.
+>   (`mean_consecutive_cost`, `knn_preservation`, `permutation_null`) — the
+>   indicators themselves are owned by `docs/evaluation_protocol.md`.
 > - Complete the `Playlist_Test` per-model observations in the README.
 
 ## Purpose
@@ -45,6 +35,9 @@ ability to bring same-genre tracks closer together:
   all cosine pairs.
 
 ## What these metrics do and do not measure
+
+Metric definitions and formulas are owned by `docs/methodology.md`. This
+section is the owner of their **interpretation**.
 
 This is the most important caveat of the whole document.
 
@@ -125,15 +118,12 @@ delta is directly comparable on both sides.
 
 ## Normalization `center_l2`
 
-`center_l2` = subtract the embedding mean then L2-renormalize. It is a
-post-processing applied **on top of** raw cosine, never instead of it: the
-disk cache stays raw, centering is computed at read time.
-
-Rationale: pre-trained embeddings are often **anisotropic** (all concentrated
-in a cone of the unit sphere), which makes the cosine between any two tracks
-artificially high. Removing the mean then renormalizing re-spreads the vectors
-around the origin and gives cosine back some discriminating power along the
-playlist's own direction.
+`center_l2` (subtract the embedding mean, then L2-renormalize) is applied
+**on top of** raw cosine, never instead of it: the disk cache stays raw and
+centering is recomputed at read time. The definition and rationale are owned
+by `docs/methodology.md` — “Similarity matrix” and “`center_l2`
+normalization — intuition”. This section reports the **observed effect** and
+its limits.
 
 ### What the deltas show
 
@@ -143,8 +133,9 @@ The deltas are **modest** (+0.008 to +0.030 AUC):
 - `clap` loses on kNN@1 (−0.033) — a saturation artefact, the raw side being
   nearly perfect at 1-NN, not an information loss.
 - These gains are **within what a 60-track playlist can resolve** (see the
-  next section) and, above all, AUC is a **genre-based** proxy. A better AUC
-  therefore does not guarantee a better vibe ordering.
+  next section) and, above all, AUC is a genre-based proxy — a better AUC
+  does not guarantee a better vibe ordering (see “What these metrics do and do
+  not measure”).
 
 ### Sample size: how much can these deltas be trusted?
 

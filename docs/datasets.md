@@ -1,9 +1,12 @@
 # Datasets
 
-> **Status:** complete. This document is the single owner of the dataset
-> descriptions (`Playlist_Test`, `Party House`) and of their reconstruction
-> recipe. The `data_prep` API, the identifier conventions and the target WAV
-> tree are documented once in `docs/methodology.md` — “Data preparation”.
+> **Status:** complete.
+>
+> **Owner:** this document owns the dataset descriptions (`Playlist_Test`,
+> `Party House`) and their reconstruction recipe. The `data_prep` API, the
+> identifier conventions and the target WAV tree → `docs/methodology.md` —
+> “Data preparation”; evaluation protocol → `docs/evaluation_protocol.md`;
+> scores → `docs/results.md`.
 >
 > **Still open (to be completed later):** legal mention (copyright + size).
 

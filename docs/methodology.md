@@ -6,8 +6,10 @@
 >
 > **Single-owner map:** dataset descriptions and reconstruction →
 > `docs/datasets.md`; evaluation protocol (human reference) →
-> `docs/evaluation_protocol.md`; scores and the final evaluated-model table →
-> `docs/results.md`. This document owns the pipeline and the metric formulas.
+> `docs/evaluation_protocol.md`; scores, the evaluated-model table and the
+> **interpretation** of the genre metrics → `docs/results.md`. This document
+> owns the pipeline, the similarity matrix (`center_l2`) definition and
+> rationale, and the metric formulas.
 
 ## Pipeline overview
 
@@ -300,7 +302,7 @@ among all pairs (`scipy.stats.rankdata`; ties get average ranks). Then:
   (degenerate label distribution).
 - No sampling / no stratification: every unordered pair is used.
 - **AUC is a *genre*-separability proxy, not a vibe metric** — see
-  `docs/results.md`.
+  `docs/results.md` (“What these metrics do and do not measure”).
 
 ### Confusion matrix
 
@@ -366,4 +368,6 @@ described in `docs/evaluation_protocol.md`.
 > re-spreads the vectors around the origin and “gives back” to the cosine
 > its discriminating power on the playlist’s own direction.
 
-(Cf. `notebooks/Documentation.md` — section “Normalisation `center_l2`”.)
+(Cf. `notebooks/Documentation.md` — section “Normalisation `center_l2`”.
+Observed effect and sample-size limits: `docs/results.md` — “Normalization
+`center_l2`”.)

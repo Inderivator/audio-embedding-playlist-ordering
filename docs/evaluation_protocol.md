@@ -3,6 +3,10 @@
 > **Status:** partial — the philosophy is set; the actual listening protocol
 > and its conclusions remain to be documented.
 >
+> **Owner:** this document owns the human-reference protocol and its limits.
+> Metric formulas → `docs/methodology.md`; scores → `docs/results.md`; dataset
+> descriptions → `docs/datasets.md`.
+>
 > **Missing information (to be completed later):**
 > - Actual listening protocol used (models auditioned, order, blind or AB).
 > - Qualitative conclusions drawn from listening.
@@ -31,7 +35,7 @@ vibe.
 In some subfolders, several tracks by the **same artist** are included, to
 probe the ability of the models to recognise an **artist signature**.
 
-Metrics (see `methodology.md` and `results.md`):
+Metrics (formulas in `docs/methodology.md`; scores in `docs/results.md`):
 
 - `kNN@1`, `kNN@5` — same-genre retrieval.
 - `AUC` — same-genre separability across all pairs.
@@ -52,7 +56,8 @@ is compared by ear. According to the README, this is the only reliable
 measure of the target concept.
 
 To back this comparison with a **relative**, reproducible signal, the
-following indicators are computed against the manual order:
+following indicators are computed against the manual order (their scores,
+when available, are reported in `docs/results.md`):
 
 - `mean_consecutive_cost` — mean similarity between consecutive tracks.
 - `knn_preservation` — relative preservation of the model’s kNN structure
