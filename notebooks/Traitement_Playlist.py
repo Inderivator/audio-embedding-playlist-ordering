@@ -575,6 +575,7 @@ else:
 # dans la sortie de cellule (ce qui repoussait le menu deroulant vers le bas).
 # `fig.show()` et meme `display(fig)` dans un widgets.Output ne donnaient pas
 # ce comportement de facon fiable selon le renderer Plotly.
+#Prérequis : pip install anywidget
 
 import ipywidgets as widgets
 from IPython.display import display
@@ -670,12 +671,13 @@ def _build_radial(names, sim, query, k=15):
 
 
 def neighbors_widget(names, sim, k0=15):
-    """Menu deroulant + slider : un choix -> mise a jour d'UNE SEULE figure.
+    """Menu deroulant + slider : un choix -> mise a jour d'UNE SEULE figure."""
 
-    Le FigureWidget est cree une seule fois puis modifie en place (traces et
-    layout) a chaque rendu : aucune nouvelle sortie n'est emise dans la
-    cellule, donc pas d'empilement de graphes.
-    """
+    import plotly.io as pio
+     # Force un rendu par mime (image/HTML) dans la sortie standard :
+     # indispensable pour que `out.clear_output()` efface bien l'ancien graphe.
+    pio.renderers.default = "plotly_mimetype"
+
     w_song = widgets.Dropdown(
         options=names, value=names[0],
         description="Référence :", layout=widgets.Layout(width="650px"))
@@ -683,17 +685,19 @@ def neighbors_widget(names, sim, k0=15):
         value=k0, min=3, max=min(40, len(names) - 1),
         description="Top k :", continuous_update=False)
 
-    fig = go.FigureWidget()   # figure unique, mise a jour en place
+    out = widgets.Output()
 
     def render(*_):
         traces, layout = _build_radial(names, sim, w_song.value, w_k.value)
-        fig.data = tuple(traces)   # remplace les traces existantes
-        fig.layout = layout        # remplace le layout (titre inclus)
+        fig = go.Figure(data=traces, layout=layout)
+        with out:
+            out.clear_output(wait=True)
+            display(fig)   # capté par `out` grace au mime renderer
 
     w_song.observe(render, names="value")
     w_k.observe(render, names="value")
     render()
-    display(widgets.VBox([w_song, w_k, fig]))
+    display(widgets.VBox([w_song, w_k, out]))
 
 
 # --- Execution ---
