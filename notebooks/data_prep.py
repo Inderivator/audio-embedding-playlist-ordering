@@ -103,6 +103,12 @@ def list_tracks(input_dir, subdirs=()):
 
     `subdirs` restreint la selection a certains sous-dossiers ; une valeur vide
     (ou None) prend tous les sous-dossiers disponibles.
+
+    L'ordre de retour (sous-dossiers tries, puis fichiers tries par nom, donc
+    lexicographique) ne sert QUE la reproductibilite : il fige la correspondance
+    indice <-> fichier pour que noms, embeddings en cache et matrices de
+    similarite restent alignes d'une execution a l'autre. Il n'a aucune
+    signification semantique et ne cherche pas a reproduire un tri humain.
     """
     available = sorted(p.name for p in input_dir.iterdir() if p.is_dir())
     selected = set(subdirs) if subdirs else set(available)

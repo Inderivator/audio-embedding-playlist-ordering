@@ -4,10 +4,6 @@
 > documented below (section "Reconstruction via `data_prep`").
 >
 > **Still open (to be completed later):**
-> - Details of the naming (numbering) of `Party House`: the human order is
->   carried by the source file `stem`, and `data_prep` preserves it verbatim
->   into the track id, but it does not parse nor validate the numbering
->   convention itself (see "Ordering caveat" below).
 > - Legal mention (copyright + size) — flagged, to be formalized.
 
 ## Overview
@@ -15,7 +11,7 @@
 | Playlist | Size | Reference labels | Role |
 |---|---|---|---|
 | `Playlist_Test` | 60 tracks (6 genres × 10) | Genre (subfolder) | Coarse-grained benchmark. Built with six distinct genres to measure the models' ability to **discriminate between genres**. Some subfolders contain several tracks by the **same artist**, to probe “artist signature” similarity. |
-| `Party House` | 382 tracks | **Human order** (numbering in the file names) | Fine-grained benchmark. Manually ordered by the author and restricted to **at most 3-4 house subgenres**; used as a **qualitative reference and relative comparison baseline**, not as ground truth (cf. `evaluation_protocol.md` — section “The human reference and its limits”). |
+| `Party House` | 382 tracks | **None** (no ground truth) | Fine-grained benchmark. A playlist the author sorted for personal use (at most 3-4 house subgenres); the ordering survives only in the file names and is used as a **qualitative** aid, never as ground truth nor as the basis of any metric (cf. `evaluation_protocol.md` — section “The human reference and its limits”). |
 
 ## Distribution
 
@@ -56,8 +52,9 @@ exposes the following primitives:
 - **Accepted input formats:** `.mp3`, `.m4a`, `.wav`, `.flac`, `.aac`
   (`AUDIO_EXTS`). Any other extension is silently ignored by `list_tracks`.
 - The **genre label is the subfolder name** — it is never read from the file
-  name. For `Party House`, the subfolder therefore holds the subgenre, and the
-  human order lives in the file `stem`.
+  name. For `Party House`, the subfolder therefore holds the subgenre, while the
+  file `stem` merely happens to carry the author's personal numbering; that
+  numbering is **informational only** and is never parsed (see section 5).
 - `subdirs=()` (or `None`) selects *all* subfolders. Passing an unknown
   subfolder raises `ValueError` listing the available ones.
 
@@ -71,6 +68,8 @@ exposes the following primitives:
 - `find_track(query, names)` resolves a track from its exact id, or from a
   case-insensitive fragment; it raises `ValueError` on ambiguity (listing the
   candidates) or on no match.
+- The `stem` is copied **verbatim** into the id: `data_prep` never interprets
+  it (no numbering parsing, no validation).
 
 ### 3. Target WAV tree
 
@@ -119,14 +118,26 @@ and never re-derived by hand.
 Re-running `ensure_wavs` on an already converted selection is a **no-op** on
 disk (only the inventory is re-listed and re-printed).
 
-### 5. Ordering caveat (`Party House`)
+### 5. Ordering: deterministic, not ground truth
 
 `list_tracks` iterates subfolders in `sorted()` (alphabetical) order and files
 in `sorted()` order on the `Path` objects, i.e. **lexicographic on the file
-name**. Consequently the human numbering of `Party House` is only preserved by
-`data_prep` when it is zero-padded (`001_…`, `002_…`); with unpadded numbers
-the lexicographic order yields `1, 10, 100, 11, …`.
+name**. This ordering serves **reproducibility only**: it freezes the
+track-index ↔ file correspondence so that names, cached embeddings and
+similarity matrices stay aligned from one run (or machine) to the next.
 
-`data_prep` itself does not re-sort. Downstream code that needs the intended
-order should use the natural-sort helpers exposed by
-`notebooks/benchmark_metrics.py` (`natural_key`, `sorted_index`).
+It carries **no semantic meaning** and is *not* an attempt to reproduce the
+author's personal ordering of `Party House`:
+
+- The ordering of `Party House` is a subjective, personal sorting. It is not a
+  ground truth, and **no metric depends on it** (cf.
+  `evaluation_protocol.md` — section “The human reference and its limits”).
+- `data_prep` neither parses nor validates the numbering carried by the stems;
+  the stem is preserved verbatim in the track id, and that is all.
+- Because the sort is lexicographic on the name, an unpadded numbering
+  (`1_…`, `10_…`, `100_…`) does not follow the numbering order. This is
+  expected and harmless given the point above.
+- Downstream code that needs a different presentation order may re-sort the
+  names for readability (e.g. `natural_key` / `sorted_index` in
+  `notebooks/benchmark_metrics.py`). That is a display choice: the permutation
+  must never feed a metric, only a plot.
