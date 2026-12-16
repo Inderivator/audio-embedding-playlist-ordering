@@ -1,14 +1,28 @@
 # Results — embedding model benchmarks
 
-> **Status:** **complete** for `Playlist_Test` — migrated from
-> `notebooks/Documentation.md`.
+> **Status:** ongoing. `Playlist_Test` (60 tracks, 6 genres) is complete on the
+> **genre-separability proxy**. The 382-track fine-grained playlist has been
+> evaluated on `clap` only, **by ear**, and is not conclusive.
 >
-> **Scope warning — single-playlist results.** All six evaluated models were
-> scored on **one** playlist, `Playlist_Test` (60 tracks, 6 genres), and on
-> that playlist only. None of them has been evaluated on the **382-track
-> fine-grained playlist** yet, so **no model has been selected** for the
-> ordering task. The tables and the ranking below only describe **genre
-> separability**; see "What these metrics do and do not measure".
+> **Scope warning — no model selected.** Two playlists have been probed:
+>
+> - **`Playlist_Test`** (60 tracks, 6 genres): all models scored on
+>   **genre-separability** proxies. This measures genre separation, not the
+>   target (vibe / mood ordering).
+> - **382-track fine-grained playlist** (same-genre, mood-driven): no genre
+>   labels, so no automatic metric could be computed. `clap` orderings were
+>   auditioned **by ear** and the result is **not convincing**: only ~1 track
+>   in 4 had a satisfactory kNN@1, and kNN@2–5 showed inconsistencies. The
+>   other models have not been run on it yet.
+>
+> **No model has been selected.** The genre-separability tables below only
+> describe genre separation; see "What these metrics do and do not measure".
+> Listening-based comparison of the orderings (primary criterion per
+> `docs/evaluation_protocol.md`) is still required.
+>
+> **Next step (see `README.md`):** the other models (`mert_95m`, `mert_330m`,
+> `muq_large`, `musicfm`) are more expensive than `clap`; the local machine has
+> only a CPU, so the next benchmark run is planned on a Google Colab **T4**.
 >
 > **Missing information (to be completed later):**
 > - Reconcile the gap: `README.md` marks `clap` centered kNN@1 = **todo**,
@@ -16,8 +30,7 @@
 > - Add a Regime B (`Party House`) section with the order-agreement indicators
 >   (`mean_consecutive_cost`, `knn_preservation`, `permutation_null`) — not
 >   present here.
-> - Complete the `Playlist_Test` ranking in the README (the README only shows
->   `clap`).
+> - Complete the `Playlist_Test` per-model observations in the README.
 
 ## Purpose
 
@@ -41,7 +54,10 @@ This is the most important caveat of the whole document.
 - Genre and vibe are distinct targets. A model that clusters genres perfectly
   can still produce a poor vibe ordering *within* a genre; conversely, a model
   that is mediocre at genre separation on this playlist (e.g. `musicfm`) can
-  still be a good candidate on a **same-genre, fine-grained** playlist.
+  still be a good candidate on the **same-genre, fine-grained** playlist.
+- In particular, **AUC is *not* a vibe metric**: it is computed on genre
+  labels, and only tells how well genre pairs are separated. A better AUC does
+  not imply a better vibe ordering.
 - Per `docs/evaluation_protocol.md`, the **primary** evaluation is
   **listening-based**: the orderings produced by each model are auditioned
   transition by transition, and the models' ability to order by vibe is
@@ -50,10 +66,8 @@ This is the most important caveat of the whole document.
 
 Practical consequences:
 
-- The ranking below must **not** be read as "the best model". It only ranks
-  models on the genre-separability proxy, on a single 60-track playlist.
-- The 382-track fine-grained playlist (same-genre, mood-driven) is the
-  relevant test for the fine-grained task. It has not been run yet.
+- The tables below must **not** be read as a model ranking. They only report
+  genre separability, on a single 60-track playlist.
 - Any conclusion on centering, layer choice, or model choice is provisional
   until it has been auditioned by ear on a playlist that reflects the actual
   task.
@@ -62,10 +76,10 @@ Practical consequences:
 
 | model               | layer          | status on `Playlist_Test`                |
 | ------------------- | -------------- | ---------------------------------------- |
-| `clap`              | default (512)  | best on genre separation (see ranking)   |
+| `clap`              | default (512)  | compared                                 |
 | `mert_95m`          | **7**          | compared (best layer of the sweep)       |
 | `mert_330m`         | **10**         | compared (best layer of the sweep)       |
-| `muq_large`         | default (1024) | compared (2nd behind `clap`)             |
+| `muq_large`         | default (1024) | compared                                 |
 | `larger_clap_music` | —              | excluded (collapsed embeddings)          |
 | `musicfm`           | default (1024) | investigation suspended (sweep errors)   |
 
@@ -75,11 +89,9 @@ All values below come from `Benchmark_Modèles.py`, cells 5 and 6. The disk
 cache stays raw: centering is recomputed at read time, never stored, which
 makes the `USE_CENTERED_SIM` toggle non-invalidating.
 
-Methodological note: MERT headers are now evaluated **at the same layer in raw
-and centered mode** (`mert_95m` layer 7, `mert_330m` layer 10), which makes the
-centering delta directly comparable. In the previous run, the raw side was
-measured at the default layer (12 / 24), very anisotropic, which artificially
-inflated the centering effect.
+Methodological note: MERT headers are evaluated **at the same layer in raw and
+centered mode** (`mert_95m` layer 7, `mert_330m` layer 10), so the centering
+delta is directly comparable on both sides.
 
 ### Raw cosine
 
@@ -117,7 +129,7 @@ inflated the centering effect.
 post-processing applied **on top of** raw cosine, never instead of it: the
 disk cache stays raw, centering is computed at read time.
 
-Intuition: pre-trained embeddings are often **anisotropic** (all concentrated
+Rationale: pre-trained embeddings are often **anisotropic** (all concentrated
 in a cone of the unit sphere), which makes the cosine between any two tracks
 artificially high. Removing the mean then renormalizing re-spreads the vectors
 around the origin and gives cosine back some discriminating power along the
@@ -125,28 +137,14 @@ playlist's own direction.
 
 ### What the deltas show
 
-Centering still helps, but the gains are now **modest** (+0.008 to +0.030 AUC),
-now that MERT checkpoints are evaluated at their optimal layer rather than at
-the last one:
+The deltas are **modest** (+0.008 to +0.030 AUC):
 
-- **AUC positive for all models** (+0.008 to +0.030). This is the most robust
-  metric for a "vibe" ordering at the scale of the whole playlist: every model
-  gains in same→different-genre separability, but only slightly.
-- **The spectacular gains previously observed on MERT are gone**
-  (`mert_95m` +0.131 → +0.011, `mert_330m` +0.082 → +0.028). They came from
-  measuring raw at the default layer (12 / 24), very anisotropic. **Changing
-  layer already fixes most of MERT anisotropy; centering only adds a small
-  extra.** In other words, for MERT the "unfolding" happens first at the layer
-  choice, not at centering.
-- **`muq_large` and `musicfm`** gain little (AUC +0.020 / +0.030): their raw
-  spaces are already well structured.
-- **`clap`** is the only one to lose on kNN@1 (−0.033, 0.967 → 0.933): a
-  saturation artefact, the raw side being nearly perfect on 1-NN. On the other
-  hand, kNN@5 (+0.023) and AUC (+0.008) improve, which is the actual use case
-  (one always looks at more than a single neighbour when ordering).
-- **`mert_95m`** is the only one to regress on kNN@5 (−0.007): its raw space at
-  layer 7 is already close to the centered behaviour. Its AUC still improves
-  (+0.011).
+- AUC improves for all 5 retained models; kNN@5 improves for 4 of 5.
+- `clap` loses on kNN@1 (−0.033) — a saturation artefact, the raw side being
+  nearly perfect at 1-NN, not an information loss.
+- These gains are **within what a 60-track playlist can resolve** (see the
+  next section) and, above all, AUC is a **genre-based** proxy. A better AUC
+  therefore does not guarantee a better vibe ordering.
 
 ### Sample size: how much can these deltas be trusted?
 
@@ -167,62 +165,44 @@ not the number of pairs. Concretely:
   can resolve: the sign is consistent across models, but the magnitude is not
   decisive.
 
-So: centering is **encouraging** (AUC improves for all 5 retained models, and
-kNN@5 improves for 4 of 5), but it is **not a settled conclusion**. It has to
-be re-validated on a larger playlist (e.g. the 382-track fine-grained one)
-before treating these gains as real. A different 60-track playlist could well
-flip the smaller deltas.
+So: centering is **encouraging**, but it is **not a settled conclusion**. It
+has to be re-validated on a larger playlist (e.g. the 382-track fine-grained
+one) and, above all, by ear, before treating these gains as real. A different
+60-track playlist could well flip the smaller deltas.
 
-### Decision
+### Current state
 
-Centering kept in the pipeline: `USE_CENTERED_SIM = True`, and the layer sweep
-is run on centered + L2 embeddings. The gain is no longer spectacular, but AUC
-improves for **all** models and kNN@5 improves for 4 of 5 — the two metrics
-that matter for ordering. With the caveat above: this is a **pipeline toggle**,
-not a definitive result; the small deltas are to be re-checked on a larger
-playlist. The apparent loss on `clap` kNN@1 is cosmetic saturation, not an
-information loss.
+`USE_CENTERED_SIM = True` is kept as a **toggle** in the pipeline, and the
+layer sweep is run on centered + L2 embeddings. But **no decision has been
+made** on whether to keep centering permanently: the deltas are small, AUC is
+a genre-based proxy, and there is no guarantee that a higher AUC means better
+similarities. **Listening-based observations with and without
+`centered_sim`, per model, on a playlist that reflects the target task, are
+required before deciding.**
 
-The `larger_clap_music` case (unchanged) confirms the limit of the approach:
-centering only brings a marginal gain there (+0.017 on kNN@1) because the
-problem is upstream (flat embeddings), not in anisotropy.
+## Per-model observations (`Playlist_Test` only — not a ranking)
 
-## Ranking (genre-separability proxy, `Playlist_Test` only)
+On centered + L2 cosine, the metrics do **not** support a ranking: the models
+are close on some axes and far on others, and when **listening** to the
+similarities on `Playlist_Test` each model was better in some regions and
+worse in others, with no clear winner. The values are reported as observed
+data:
 
-On centered + L2 cosine (the view retained for the ordering pipeline), **as a
-genre-separation proxy only**:
-
-1. **`clap`** — 0.933 / 0.823 / 0.942. Best on all three metrics **for this
-   test**. Its only caveat is unchanged: its centered kNN@1 (0.933) is below
-   its raw value (0.967), but remains far above all the others. Being the best
-   at genre separation does **not** imply it will be the best at same-genre
-   fine-grained discrimination — that is untested.
-
-2. **`muq_large`** — 0.850 / 0.797 / 0.921. Second on kNN@5 and AUC. Its kNN@1
-   (0.850) is now overtaken by `mert_95m` (0.867), but it keeps a clear lead on
-   kNN@5 (0.797 vs 0.720) and AUC (0.921 vs 0.901), so it stays the #1
-   challenger on the retained metrics. Gains little from centering: the space
-   is already structured.
-
-3. **`mert_95m`** — 0.867 / 0.720 / 0.901. The layer change (7 instead of 12)
-   takes it from 0.700 / 0.563 / 0.800 to 0.867 / 0.720 / 0.901 — a much
-   larger jump than centering. It even overtakes `mert_330m` on kNN@1 and AUC.
-   Its weak point: kNN@5 (0.720), the lowest of the four retained.
-
-4. **`mert_330m`** — 0.817 / 0.773 / 0.888. Better than `mert_95m` on kNN@5
-   (0.773 vs 0.720) but lower on kNN@1 and AUC. Moving to layer 10 (instead of
-   24) also improves every metric compared to the previous run.
-
-5. **`musicfm`** — 0.767 / 0.607 / 0.857. Plausible numbers, but the sweep
-   output is unreliable (see the `musicfm` section) → investigation suspended.
-   Poor at genre separation here, but still a lead worth trying on the
-   same-genre fine-grained playlist.
-
-**Provisional reading:** on the `Playlist_Test` genre-separability proxy,
-`clap` leads, `muq_large` follows, `mert_*` are usable as backup or for
-ensembling, and `musicfm` is on hold. This does **not** decide which model to
-keep: the fine-grained task is untested, and the primary criterion (listening)
-has not been applied yet.
+- **`clap`** — 0.933 / 0.823 / 0.942. Highest on all three metrics for this
+  test. Raw kNN@1 is 0.967 → 0.933 centered: a saturation artefact, not an
+  information loss. Being strong at genre separation does **not** imply it
+  will be the best at same-genre fine-grained discrimination — untested here,
+  and the by-ear evaluation of `clap` on the 382-track playlist was not
+  conclusive.
+- **`muq_large`** — 0.850 / 0.797 / 0.921. Gains little from centering: the
+  space is already structured.
+- **`mert_95m`** — 0.867 / 0.720 / 0.901. Sensitive to the layer choice (see
+  layer sweep).
+- **`mert_330m`** — 0.817 / 0.773 / 0.888. Sensitive to the layer choice (see
+  layer sweep).
+- **`musicfm`** — 0.767 / 0.607 / 0.857. Poor at genre separation here, but
+  the layer sweep was unreliable; the investigation is suspended. Still a lead
+  to try on the same-genre fine-grained playlist.
 
 ## Layer sweep
 
@@ -290,31 +270,37 @@ layer selection did not produce distinct embeddings on that clone: the sweep
 output is an artefact, not a measurement.
 
 Decision: **the investigation is suspended, not abandoned.** The track was not
-pushed further because `musicfm` already trails `clap` and `muq_large`
-here, and fixing it would require modifying the model facade for no gain on
-this test. It remains an interesting lead, though: `musicfm`'s poor numbers
-here are a **genre-separation** score, and the fine-grained (same-genre) task
-is untested. It may well be worth trying on the 382-track fine-grained
-playlist despite the mediocre `Playlist_Test` result. The investigation will
-probably be resumed later.
+pushed further because `musicfm` trails `clap` and `muq_large` on this
+genre-separability test, and fixing it would require modifying the model
+facade for no gain on this test. It remains an interesting lead, though: the
+poor numbers here are a **genre-separation** score, and the fine-grained
+(same-genre) task is untested. It may well be worth trying on the 382-track
+fine-grained playlist despite the mediocre `Playlist_Test` result. The
+investigation will probably be resumed later.
 
 Note: the `musicfm` numbers in the comparative table (raw and centered) come
 from **cell 6**, not from the sweep — they are plausible, but since the model
 does not allow choosing a layer, we do not know which representation they were
-measured on. They are kept only to position `musicfm`, not to select it.
+measured on. They are kept only to position `musicfm`.
 
 ## Open questions / next steps
 
-- **Fine-grained test**: run the retained models on the 382-track
-  same-genre playlist. This is the only test that can actually discriminate
-  between models for the target task.
+- **Other models on Colab T4**: the non-`clap` models are more expensive than
+  `clap`; the local machine only has a CPU, so the next benchmark run is
+  planned on a Google Colab **T4** (see `README.md`).
+- **Fine-grained test (382-track playlist)**: `clap` was auditioned by ear and
+  the result was not convincing (only ~1/4 of tracks had a satisfactory
+  kNN@1, kNN@2–5 showed inconsistencies). The other models still have to be
+  tried on it. This is the only test that can actually discriminate between
+  models for the target task.
 - **Listening-based evaluation**: audition the orderings transition by
   transition, per `docs/evaluation_protocol.md`. This is the primary criterion
   and the only reliable measure of the target concept.
+- **Centering**: listening-based comparison with and without `centered_sim`,
+  per model, on a playlist that reflects the target task, before deciding
+  whether to keep it.
 - **Model combination** (concatenating or averaging the embeddings, centered or
   not) is an interesting lead and one of the improvement axes, but **nothing
   has been tested yet**.
-- **`musicfm`**: investigation resumed later; test it on the same-genre
-  fine-grained playlist despite the poor `Playlist_Test` score.
-- **Centering on a larger playlist**: the gains above are within what a
-  60-track playlist can resolve; confirm them before treating them as settled.
+- **`musicfm`**: resume later; test it on the same-genre fine-grained playlist
+  despite the poor `Playlist_Test` score.
