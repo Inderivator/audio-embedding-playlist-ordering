@@ -5,6 +5,13 @@
 
 **Status:** Work in progress — currently in the experimentation phase.
 
+> **Owner:** this document is the entry point and high-level summary. Dataset
+> descriptions and reconstruction → `docs/datasets.md`; pipeline, similarity
+> matrix (`center_l2`), model registry and metric formulas →
+> `docs/methodology.md`; human-reference protocol and its limits →
+> `docs/evaluation_protocol.md`; scores, model table, layer sweep and
+> interpretation → `docs/results.md`.
+
 ---
 
 ## TL;DR
@@ -15,11 +22,13 @@
 - **Approach:** benchmark pretrained audio embedding models under two
   complementary evaluation regimes: **genre-labeled** and **listening-based**
   (supported by a human-ordered playlist).
-- **Headline result:** `clap` (`laion/clap-htsat-unfused`) is the current
-  reference on the genre-labeled playlist — kNN@1=0.967, kNN@5=0.800,
-  AUC=0.934 (raw), and kNN@5=0.823, AUC=0.942 after centering.
+- **Headline result:** `clap` (`laion/clap-htsat-unfused`) leads on the
+  genre-labeled playlist — kNN@1=0.967, kNN@5=0.800, AUC=0.934 (raw), and
+  kNN@1=0.933, kNN@5=0.823, AUC=0.942 after centering. These scores are a
+  **genre-separability proxy**; **no model is selected yet** — the
+  listening-based comparison remains required (see `docs/results.md`).
 - **Case study:** `laion/larger_clap_music` was rejected after a structured
-  diagnostic eliminating 7 hypotheses — the collapse is intrinsic to the
+  diagnostic eliminating 5 hypotheses — the collapse is intrinsic to the
   checkpoint, not a bug in our pipeline.
 - **Long-term goal:** a vibe-based playlist reorderer. The work presented here
   is what determines which embedding model to build it on.
@@ -87,29 +96,38 @@ ear-based comparison, never as a verdict on their own.
 
 | Playlist | Size | Reference labels | Role |
 |---|---|---|---|
-| `Playlist_Test` | 60 tracks (6 genres × 10) | Genre (subfolder) | Coarse-grained benchmark. Contains several tracks from the same artist across subfolders to probe "artist signature" similarity. |
-| `Party House` | 382 tracks | **Human ordering** (numbering in filenames) | Fine-grained benchmark. Manually ordered by "vibe"; used as a *qualitative reference point and relative comparison baseline*, not as ground truth (see Motivation → *On the human reference and its limits*). |
+| `Playlist_Test` | 60 tracks (6 genres × 10) | Genre (subfolder) | Coarse-grained benchmark. Built with six distinct genres to measure genre discrimination; some subfolders contain several tracks by the **same artist**, to probe "artist signature" similarity. |
+| `Party House` | 382 tracks | **None** (no ground truth) | Fine-grained benchmark. A manually ordered playlist (at most 3-4 house subgenres); the ordering survives only in the file names and is used as a *qualitative aid*, never as ground truth nor as the basis of any metric. |
 
 The audio files are not distributed with this repository (copyright + size).
-**todo:** explain how to reconstitute a compatible dataset via `data_prep`.
+The reconstruction recipe via `data_prep` is owned by `docs/datasets.md` —
+"Reconstruction via `data_prep`".
 
 ---
 
 ## Method
 
-**todo:** add a small pipeline diagram and a paragraph describing the phases
-(audio → WAV → embedding → similarity matrix → metrics).
+The pipeline has four phases: audio preparation (ffmpeg → mono WAV), embedding
+extraction (disk-cached), similarity matrix (raw cosine, optional
+`center_l2`), evaluation (Regime A metrics + listening). The diagram, the
+`data_prep` API, the model registry, the embedding cache layout and the metric
+formulas are all owned by `docs/methodology.md` — this section only summarises
+them.
 
 ### Embedding extraction
 
-**todo:** list models evaluated, preprocessing, embedding cache strategy.
+Model registry (`MODELS`), chunking, pooling and the disk cache strategy are
+owned by `docs/methodology.md` — "Embedding extraction". The models actually
+evaluated (and their status) are in `docs/results.md` — "Models evaluated";
+their scores are in "Comparative results (raw vs centered + L2)".
 
 ### Evaluation regimes
 
 **Regime A — Genre-labeled (`Playlist_Test`)**
 
 - `kNN@1`, `kNN@5` — same-genre retrieval
-- `AUC` — same-genre area under the curve
+- `AUC` — same-genre separability over all pairs
+- Metric formulas → `docs/methodology.md`; scores → `docs/results.md`.
 - **todo:** remaining metrics and any per-artist analysis.
 
 **Regime B — Human-reference (`Party House`)**
@@ -131,28 +149,38 @@ listening comparison:
   to the human ordering
 - `permutation_null` — statistical baseline for consecutive-cost significance
 
+The protocol, its limits and the "small errors compound" discussion are owned
+by `docs/evaluation_protocol.md`.
+
 **todo:** write down the listening protocol actually used (which models, in
 which order, blind or AB comparison) and report the qualitative conclusions
-it led to.
+it led to — tracked in `docs/evaluation_protocol.md`.
 
 ---
 
 ## Results
+
+Full tables, layer sweep, sample-size discussion and interpretation →
+`docs/results.md`.
 
 ### `Playlist_Test` — genre-labeled regime
 
 | Model | Centering | kNN@1 | kNN@5 | AUC |
 |---|---|---|---|---|
 | `clap` (`laion/clap-htsat-unfused`) | no | 0.967 | 0.800 | 0.934 |
-| `clap` (`laion/clap-htsat-unfused`) | yes | **todo** | 0.823 | 0.942 |
-| **todo:** other models | | | | |
+| `clap` (`laion/clap-htsat-unfused`) | yes | 0.933 | 0.823 | 0.942 |
+
+The other models (`mert_95m` layer 7, `mert_330m` layer 10, `muq_large`,
+`musicfm`), plus `larger_clap_music` (rejected) and the suspended `musicfm`
+layer sweep, are covered in `docs/results.md` — "Comparative results (raw vs
+centered + L2)", "Models evaluated", "Excluded / suspended models".
 
 ### `Party House` — listening-based regime
 
 **todo:** qualitative comparison of `clap` — the only model evaluated on this
 playlist (CPU-only compute, playlist too long for the other models; extension
 planned via Colab T4), plus the order-agreement indicators as a relative
-signal.
+signal. Tracked in `docs/results.md`.
 
 ---
 
