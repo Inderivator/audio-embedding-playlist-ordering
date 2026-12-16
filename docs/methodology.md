@@ -1,12 +1,8 @@
 # Methodology
 
-> **Status:** partial — data preparation and embedding extraction are
-> documented; metric formulas and retained evaluation hyperparameters are
-> still to be frozen.
->
-> **Missing information (to be completed later):**
-> - Mathematical formulas of the metrics (Regime A).
-> - Retained evaluation metric hyperparameters (kNN k, AUC setup, threshold).
+> **Status:** complete for the current scope — data preparation, embedding
+> extraction, similarity matrix, Regime A metric formulas, and retained
+> evaluation hyperparameters are documented.
 
 ## Pipeline overview
 
@@ -214,18 +210,100 @@ changing an evaluation parameter never invalidates an embedding cache.
 > playlists (which have no genre labels). In particular, the confusion
 > matrix, the AUC and the similarity heatmap are only relevant in this
 > setting.
+>
+> **Guard:** all three metrics share the same applicability check,
+> `benchmark_metrics.has_genre_labels(names)`, which requires **at least
+> two distinct non-empty genres**. On an unlabeled playlist (e.g.
+> `Party house`) or a single-genre playlist, the metric functions return
+> `NaN`/`{}` and the report skips them; evaluation then falls back to
+> human listening (see `docs/evaluation_protocol.md`).
 
-Implemented in `notebooks/benchmark_metrics.py`:
+Implemented in `notebooks/benchmark_metrics.py`. Notations used below:
 
-- **`kNN@1`, `kNN@5`** — `knn_same_genre(labels, sim, k)`: proportion of
-  the k nearest neighbours that share the query track’s genre.
-- **`AUC`** — `auc_same_genre(labels, sim)`: global separability
-  (“same genre” class vs “different genre”) over all cosine pairs.
-- **`confusion_matrix(labels, sim)`** — per-genre pair counts (same-genre
-  vs cross-genre); only meaningful with genre subfolders.
-- **`plot_heatmap(names, sim)`** — similarity heatmap; readable only when
-  tracks are ordered by genre subfolders (blocks reveal genre structure).
-- Associated helper: `neighbors_widget` (interactive neighbour inspection).
+- `N`: number of tracks in the playlist.
+- `sim ∈ [-1, 1]^{N × N}`: symmetric cosine similarity matrix
+  (`compute_sim(embeddings)`, or after `center_l2` when
+  `USE_CENTERED_SIM = True`). Diagonal `sim[i, i] = 1.0` since the rows
+  are L2-normalised (raw or after `center_l2`).
+- `g_i`: genre label of track `i`, `G = unique({g_i})`, `|G| ≥ 2`.
+- `N_k(i)`: the k nearest neighbours of `i` under cosine, **excluding `i`
+  itself** — obtained by sorting `-sim[i, :]` descending and dropping the
+  first entry (which is `sim[i, i] = 1.0`; exact whenever self-similarity
+  is unique, which holds unless two tracks share identical embeddings).
+
+### kNN@k
+
+For each query `i`, the fraction of its k nearest neighbours that share
+its genre, averaged over all `N` tracks:
+
+    kNN@k = (1 / N) · Σ_{i=1..N} (1 / k) · Σ_{j ∈ N_k(i)} 1[ g_j = g_i ]
+
+- `k` is clamped to `min(k, N - 1)` for very small playlists
+  (`knn_same_genre` guards `N < 2` and returns `NaN`).
+- Reported for `k = 1` (`kNN@1`) and `k = 5` (`kNN@5`).
+- Range `[0, 1]`; chance baseline `≈ 1 / |G|` (printed as
+  `Baseline hasard` in `geometry_report`).
+
+### AUC (Mann-Whitney)
+
+Over all **unordered pairs** `P = {(i, j) : i < j}`, `|P| = N(N-1)/2`:
+
+    P⁺ = {(i, j) ∈ P : g_i = g_j}      n⁺ = |P⁺|   (same-genre pairs)
+    P⁻ = P \ P⁺                        n⁻ = |P⁻|   (cross-genre pairs)
+
+Let `rank(s_ij)` be the **ascending** rank of the pair similarity `s_ij`
+among all pairs (`scipy.stats.rankdata`; ties get average ranks). Then:
+
+    R⁺  = Σ_{(i, j) ∈ P⁺} rank(s_ij)
+    AUC = ( R⁺ − n⁺ (n⁺ + 1) / 2 ) / ( n⁺ · n⁻ )
+
+- Standard Mann-Whitney U formulation with `n_pos = n⁺` and
+  `n_neg = n⁻`.
+- Range `[0, 1]`; `0.5` = chance, `1.0` = perfect separation of
+  same-genre vs cross-genre pairs. `NaN` if `n⁺ = 0` or `n⁻ = 0`
+  (degenerate label distribution).
+- No sampling / no stratification: every unordered pair is used.
+- **AUC is a *genre*-separability proxy, not a vibe metric** — see
+  `docs/results.md`.
+
+### Confusion matrix
+
+Square `|G| × |G|` matrix, rows = **true genre**, columns = **genre of
+the top-1 nearest neighbour** (under cosine, excluding self):
+
+    CM[r, c] = #{ i : g_i = r  and  g_{ argmax_{j ≠ i} sim[i, j] } = c }
+
+- Diagonal = correct 1-NN genre retrievals; off-diagonal = genre
+  cross-talk. Row sums give per-genre track counts.
+- Only meaningful with genre subfolders.
+
+### Visualisation
+
+- **`plot_heatmap(names, sim)`** — cosine similarity heatmap; tracks are
+  auto-sorted by `(genre, natural_key(titre))` on labelled playlists (so
+  genre block structure is visible) and by `natural_key(name)` otherwise.
+- **`neighbors_widget(names, sim, k0=15)`** — interactive neighbour
+  inspection (dropdown reference track + slider `k`).
+
+### Retained evaluation hyperparameters
+
+| Parameter | Retained value | Notes |
+|-----------|----------------|-------|
+| `k` (kNN) | `1` and `5` | Reported as `kNN@1` and `kNN@5`. |
+| AUC pairs | all unordered pairs (`N(N-1)/2`) | No sampling, no stratification. |
+| AUC statistic | Mann-Whitney U, ascending ranks | `scipy.stats.rankdata` default (ties = average ranks). |
+| Threshold | **none** | All three metrics are **threshold-free** — no decision boundary, no margin, no τ. |
+| Applicability | ≥ 2 distinct non-empty genres | `has_genre_labels(names)`; otherwise metric returns `NaN` / report skipped. |
+| Chance baseline | AUC = 0.5, kNN@1 ≈ 1/\|G\| | Printed by `geometry_report`. |
+
+Notes:
+
+- `n_components` in `whiten_pca` defaults to `min(N-1, d, 128)`; the
+  whitening path is **out of the reference protocol** (see “Similarity
+  matrix”) and is not part of the retained hyperparameter set above.
+- `USE_CENTERED_SIM` and `MODEL_LAYERS` are similarity-representation and
+  final-layer choices (see `docs/results.md`), **not** metric
+  hyperparameters — they never change the formulas above.
 
 ## Evaluation — human listening (reference)
 
