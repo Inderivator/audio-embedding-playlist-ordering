@@ -23,8 +23,10 @@ The pipeline has four phases:
 3. **Similarity matrix** — cosine similarity on raw embeddings
    (`benchmark_metrics.compute_sim`), with an optional centering + L2 step
    (`benchmark_metrics.center_l2`).
-4. **Evaluation** — genre-retrieval metrics (Regime A) and metrics of
-   agreement with a human ordering reference (Regime B).
+4. **Evaluation** — genre-retrieval metrics (Regime A), meaningful only on
+   the genre-labelled `playlist_test` set, plus **human listening on
+   similarities**, which is the only fully coherent test of the tool's
+   actual purpose (see `docs/evaluation_protocol.md`).
 
 > **To be completed:** add a pipeline diagram and a paragraph describing each
 > phase (inputs, outputs, disk artifacts).
@@ -107,20 +109,23 @@ Implemented in `notebooks/benchmark_metrics.py`:
 - Associated helpers: `neighbors_widget` (neighbour inspection),
   `sequential_report`, `sequential_auc`.
 
-## Metrics — Regime B (human-reference)
+## Evaluation — human listening (reference)
 
-Implemented in `notebooks/Traitement_Playlist.py`:
+There is **no order-based metric reference** in this project.
+`notebooks/Traitement_Playlist.py` is the **first prototype** written to get
+an idea of what a playlist sorter could produce; only CLAP was evaluated with
+it. The orderings it produced (e.g. the “party house” playlist) are **one
+person's listening preferences**, not a general ground truth, so the
+order-comparison helpers kept in that file — `mean_consecutive_cost`,
+`knn_preservation`, `permutation_null` — are **deprecated** and must not be
+used as evaluation metrics: they measure agreement with an arbitrary
+reference ordering rather than the quality of the similarity model itself.
 
-- **`mean_consecutive_cost(order, sim)`** — mean similarity between
-  consecutive tracks of the provided order.
-- **`knn_preservation(order, sim, k, w)`** — preservation of the model’s kNN
-  structure relative to the human order.
-- **`permutation_null(sim, order_size, n_perm, seed, k, w)`** — statistical
-  baseline (permutations) for the significance of the consecutive cost.
-
-> **To be completed:** formalize each metric (formulas) and freeze the
-> retained hyperparameters (the code signatures show defaults `k=5`, `w=5`,
-> `n_perm=1000`, `seed=0` — to be confirmed).
+The most coherent test is **human listening on pairwise similarities**: a
+listener judges whether the retrieved neighbours (and the proposed ordering)
+are relevant, with no reference order involved. This is the evaluation that
+matters for the actual use case, and its protocol is described in
+`docs/evaluation_protocol.md`.
 
 ## `center_l2` normalization — intuition
 
