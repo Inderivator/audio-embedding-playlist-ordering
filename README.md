@@ -200,8 +200,11 @@ this task. A structured diagnostic eliminated all plausible bug hypotheses:
 
 **Verdict:** the checkpoint itself is flat. This is not a bug in our pipeline
 and it is not recoverable without retraining, so the model is unusable for
-this task. `clap` (`laion/clap-htsat-unfused`) remains the reference CLAP
-checkpoint.
+this task. Within the CLAP family, `clap` (`laion/clap-htsat-unfused`) is the
+checkpoint retained — this does **not** make it the model selected for the
+project; model selection is still pending the listening-based comparison
+(see TL;DR and "What these metrics do and do not measure" in
+`docs/results.md`).
 
 ---
 
