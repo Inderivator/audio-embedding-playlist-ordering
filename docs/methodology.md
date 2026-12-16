@@ -7,16 +7,15 @@
 > - Pipeline diagram (SVG or ASCII).
 > - Mathematical formulas of the metrics.
 > - Retained hyperparameters (confirmed in the code, to be frozen here).
-> - Actual status of the `whiten_pca` / `whiten_zca` whitening.
 
 ## Pipeline overview
 
 The pipeline has four phases:
 
 1. **Audio preparation** — convert tracks to WAV (48 kHz by default in the
-   code) and structure them into genre subfolders
-   (`data_prep.build_wavs`). *Genre subfolder structuring is only performed
-   for `playlist_test`* (see below).
+   code) and derive a genre label from the source subfolder name
+   (`data_prep.build_wavs`). *Genre-labelled source subfolders are only
+   present for `playlist_test`* (see below).
 2. **Embedding extraction** — run the WAVs through a pre-trained model, with
    a disk cache (`model_zoo.get_embeddings`, driven by the model facade
    `available_models` / `load_model` / `unload_model`).
@@ -39,11 +38,19 @@ The `notebooks/data_prep.py` module covers data preparation:
   location and canonical track naming.
 - `list_tracks`, `find_track` — inventory of the available tracks.
 - `convert_to_wav` — conversion (default `sr=48000` in the signature).
-- `build_wavs` — builds the WAVs structured by genre.
+- `build_wavs` — builds the WAVs, labelled by genre.
+- `ensure_wavs` — high-level entry point: locates the playlist folder,
+  converts the selection, and returns `(wav_dir, tag)`.
 
-### Genre subfolders — scope and purpose
+### Genre labels — scope and purpose
 
-Structuring the WAVs into genre subfolders is **only done for
+The genre label comes from the **source subfolder name**: `list_tracks`
+enumerates the subfolders of the playlist directory and pairs each audio
+file with the name of its parent subfolder. That label is carried into the
+output WAV filename (`<genre>__<stem>.wav`); the output directory itself is
+flat (`data/wav/<tag>/`).
+
+Organizing the source playlist into genre subfolders is **only done for
 `playlist_test`**. It is not a general property of the pipeline: real
 playlists are not organized by genre, so the genre subfolders exist
 specifically to build a **labelled evaluation set**.
@@ -53,9 +60,29 @@ to **discriminate between musical genres**. Consequently, every metric that
 relies on the genre label is only meaningful on a playlist sorted by
 genre subfolders — see “Metrics — Regime A (genre-labeled)” below.
 
-> **To be completed:** detail the naming format (`track_id`), the convention
-> for genre subfolders (only for `playlist_test`), and the supported input
-> formats.
+### Naming, selection and input formats
+
+- **Selection tag** — `selection_tag(playlist_name, subdirs)` returns
+  `<playlist>__all` when no subfolder is restricted, otherwise
+  `<playlist>__<sub1>-<sub2>-...` (subfolders sorted). The tag names the
+  output directory `data/wav/<tag>/` (`WAV_ROOT = Path("data/wav")`) and
+  acts as the cache key shared with `model_zoo.get_embeddings`.
+- **Track id** — `track_id(genre, stem)` returns `<genre>__<stem>`; the WAV
+  is written to `data/wav/<tag>/<genre>__<stem>.wav`. `parse_name` is the
+  inverse: it splits on the first `__` into `(genre, title)`.
+- **Track lookup** — `find_track(query, names)` accepts an exact track id or
+  a case-insensitive fragment, and raises `ValueError` on ambiguity or no
+  match.
+- **Supported input formats** — `.mp3`, `.m4a`, `.wav`, `.flac`, `.aac`
+  (`AUDIO_EXTS`, matched case-insensitively on the suffix).
+- **Conversion** — `convert_to_wav` runs `ffmpeg` to mono 48 kHz
+  (`-ac 1 -ar 48000 -vn`). It is idempotent: an existing destination is
+  returned untouched, so re-running `build_wavs` on an already converted
+  selection is a no-op.
+- **Failure modes** — `list_tracks` raises `ValueError` if a requested
+  subfolder does not exist; `ensure_wavs` raises `FileNotFoundError` if the
+  playlist folder cannot be located; `build_wavs` prints a message and
+  returns an empty list when no audio file matches the selection.
 
 ## Embedding extraction
 
@@ -82,11 +109,11 @@ non-invalidating (cf. `notebooks/Documentation.md`).
 - **Centering + L2** — `benchmark_metrics.center_l2(embeddings)`: subtracts
   the mean of the embeddings, then renormalizes with L2. Applied **in
   addition to** raw cosine, never instead of it.
-- **Whitening (available in the code, not used as a reference)** —
-  `benchmark_metrics.whiten_pca` and `benchmark_metrics.whiten_zca`.
-
-> **To be completed:** state whether `whiten_pca` / `whiten_zca` were
-> evaluated and with what results.
+- **Whitening (available in the code, out of the reference protocol)** —
+  `benchmark_metrics.whiten_pca` and `benchmark_metrics.whiten_zca` exist
+  in the codebase but are **not** part of the reference similarity protocol,
+  which relies on raw cosine (`compute_sim`) and the optional `center_l2`
+  normalization only. No reference comparison involves whitening.
 
 ## Metrics — Regime A (genre-labeled)
 
