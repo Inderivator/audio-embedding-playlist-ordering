@@ -4,30 +4,29 @@
 # Metriques et visualisations **sans dependance aux modeles**.
 #
 #   - Cellule A : qualite de la geometrie (kNN-genre, AUC-genre, matrice de
-#     confusion) - cf. cellule 13-A de `Traitement_Playlist.py`.
+#     confusion) - cf. cellule 13 de `Traitement_Playlist.py`.
 #   - Cellule B : heatmap cosinus + radial plot top-k (cellule 14).
 #   - Cellule C : sweep de layer (metriques par couche a partir d'embeddings
 #     multi-layers produits par `model_zoo.get_embeddings_all_layers`).
 #   - Cellule D : blanchiment PCA / ZCA avec recalcul des memes metriques
-#     (genre OU sequentiel) pour diagnostiquer l'anisotropie des embeddings.
+#     (genre) pour diagnostiquer l'anisotropie des embeddings.
 #   - Cellule E : variantes "chunks" (Axis 1) - similarite fine-grained
 #     (MaxSim, top-k mean sur la matrice inter-chunks) a partir des chunks
 #     par morceau fournis par `model_zoo.get_embeddings_with_chunks`.
 #
-# **Deux types de playlists supportes, sans configuration :**
+# **Portee des metriques :** les metriques genre (kNN-genre, AUC-genre,
+# matrice de confusion) requierent une playlist etiquetee par genre (noms
+# au format `genre__titre`, au moins deux genres distincts, ex.
+# `Playlist_Test`). Sur une playlist sans labels (ex. `Party house`), ces
+# metriques n'ont pas de sens et ne sont pas calculees. L'ordre d'une
+# playlist etant subjectif, aucune metrique d'accord avec un ordre de
+# reference n'est utilisee (cf. docs/methodology.md et
+# docs/evaluation_protocol.md) ; l'evaluation se fait alors par ecoute
+# humaine.
 #
-#   1. Etiquetee : noms au format `genre__titre` (ex. `Playlist_Test` ou le
-#      genre est le nom du sous-dossier). Metriques genre (kNN-genre,
-#      AUC-genre, matrice de confusion) ; heatmap triee par (genre, titre).
-#
-#   2. Non etiquetee : pas de `__`, ou un seul genre (ex. `Party house` avec
-#      ses morceaux numerotes a plat). Les metriques "genre" n'ont pas de
-#      sens -> on bascule sur des metriques **sequentielle**s s'appuyant sur
-#      le premier entier du nom (hypothese "numeros proches = sonorites
-#      proches") ; heatmap triee par ordre numerique naturel.
-#
-# Le choix est automatique via `has_genre_labels(names)` : True s'il existe
-# au moins DEUX genres non vides distincts, False sinon.
+# Le tri des affichages (heatmap, radial, ...) reste automatique :
+# `(genre, titre)` si etiquetee, sinon ordre numerique naturel du titre
+# (`natural_key`). C'est un choix de presentation, pas une metrique.
 #
 # Utilise `find_track` de `data_prep`. `data_prep.parse_name` reste strict
 # pour les playlists etiquetees ; ce module ne l'appelle plus (il dispose de
@@ -36,7 +35,7 @@
 # %% Cellule 1 - Imports
 import re
 import numpy as np
-from scipy.stats import rankdata, spearmanr
+from scipy.stats import rankdata
 from IPython.display import display
 
 from data_prep import find_track
@@ -66,10 +65,10 @@ def _genre_labels(names):
 def has_genre_labels(names):
     """True si AU MOINS 2 genres non vides distincts existent.
 
-    - Playlist etiquetee (Playlist_Test)          : True.
-    - Playlist a plat (Party house)               : False.
+    - Playlist etiquetee (Playlist_Test)           : True.
+    - Playlist a plat (Party house)                : False.
     - Playlist mono-genre (un seul `genre` partout): False (metriques
-      genre triviales, on prefere les metriques sequentielles).
+      genre triviales).
     """
     labels = [g for g in (split_name(nm)[0] for nm in names) if g]
     return len(set(labels)) >= 2
@@ -98,11 +97,11 @@ def sorted_index(names, by="auto"):
 
     - `by='auto'`  : `(genre, titre)` si >= 2 genres, sinon numerique naturel.
     - `by='genre'` : `(genre, natural_key(titre))`.
-    - `by='name'`  : `natural_key(nom)` (toute playlist sans genre, et
-      metriques sequentielles).
+    - `by='name'`  : `natural_key(nom)` (playlist a plat).
 
     Retourne un `np.ndarray` d'entiers utilisable directement dans
-    `sim[np.ix_(perm, perm)]`.
+    `sim[np.ix_(perm, perm)]`. Necessaire pour rendre les heatmaps
+    lisibles ; n'entre pas dans le calcul des metriques.
     """
     names = [str(n) for n in names]
     if by == "auto":
@@ -118,7 +117,7 @@ def sorted_index(names, by="auto"):
                     dtype=int)
 
 
-# %% Cellule 3 - Metriques genre + secours sequentiel
+# %% Cellule 3 - Metriques genre (applicables uniquement aux playlists etiquetees)
 def knn_same_genre(labels, sim, k=1):
     """Fraction des k plus proches voisins (embedding) qui partagent le genre."""
     labels = np.asarray(labels)
@@ -158,64 +157,6 @@ def confusion_matrix(labels, sim):
     return genres, cm
 
 
-def sequential_report(names, sim, w=5, verbose=True):
-    """Metriques valables SANS labels de genre (Party house).
-
-    Hypothese : l'ordre "correct" est donne par le premier entier du nom
-    (numerotation manuelle de la playlist). On mesure si la similarite
-    cosinus decroit avec l'ecart d'indice dans cet ordre.
-
-    Retourne un dict avec :
-      - seq_corr   : Spearman entre sim[i,j] et -|i-j| (1.0 = parfait)
-      - seq_knn@1  : fraction de morceaux dont le + proche voisin est
-                     a |i-j| <= w dans l'ordre naturel
-      - seq_knn@5  : idem sur les 5 plus proches voisins
-      - seq_decay  : {|i-j|: sim moyenne} pour |i-j| in {1,2,3,5,10}
-    """
-    names = [str(n) for n in names]
-    n = len(names)
-    perm = sorted_index(names, by="name")
-    sim_ord = np.asarray(sim)[np.ix_(perm, perm)]
-
-    corr = float("nan")
-    knn1 = float("nan")
-    knn5 = float("nan")
-    decay = {}
-
-    if n >= 3:
-        iu = np.triu_indices(n, k=1)
-        d = np.abs(iu[0] - iu[1]).astype(np.float64)
-        s = sim_ord[iu].astype(np.float64)
-        try:
-            corr = float(spearmanr(s, -d).correlation)
-        except Exception:
-            corr = float("nan")
-        for delta in (1, 2, 3, 5, 10):
-            if delta >= n:
-                continue
-            mask = d == delta
-            if mask.any():
-                decay[int(delta)] = float(s[mask].mean())
-
-        neigh1 = np.argsort(-sim_ord, axis=1)[:, 1]
-        knn1 = float((np.abs(neigh1 - np.arange(n)) <= w).mean())
-        kk = min(5, n - 1)
-        neigh5 = np.argsort(-sim_ord, axis=1)[:, 1:kk + 1]
-        knn5 = float((np.abs(neigh5 - np.arange(n)[:, None]) <= w).mean())
-
-    if verbose:
-        print(f"  seq_corr (Spearman sim vs -|i-j|)    : {corr:.3f}")
-        print(f"  seq_kNN@1 (voisin a <= {w} pres)     : {knn1:.3f}")
-        print(f"  seq_kNN@5 (5 voisins a <= {w} pres)  : {knn5:.3f}")
-        if decay:
-            pretty = ", ".join(f"|i-j|={dd}: {vv:.3f}"
-                               for dd, vv in decay.items())
-            print(f"  sim moyenne par ecart ({pretty})")
-
-    return {"seq_corr": corr, "seq_knn@1": knn1, "seq_knn@5": knn5,
-            "seq_decay": decay}
-
-
 def compute_sim(embeddings):
     """Similarite cosinus = produit scalaire (embeddings deja normalisees)."""
     return embeddings @ embeddings.T
@@ -236,30 +177,29 @@ def center_l2(embeddings):
     return (x / norms).astype(np.float32)
 
 
-# %% Cellule 4 - Rapport qualite de geometrie (genre OU sequentiel)
+# %% Cellule 4 - Rapport qualite de geometrie (metriques genre)
 def geometry_report(model_name, names, sim):
-    """Imprime le rapport et renvoie un dict de metriques.
+    """Imprime le rapport et renvoie un dict de metriques genre.
 
-    Mode automatique :
-      - Playlist etiquetee (>= 2 genres) :
+    Playlist etiquetee (>= 2 genres) :
           {knn@1, knn@5, auc}
-      - Playlist sans genre (Party house) :
-          {seq_corr, seq_knn@1, seq_knn@5, seq_decay}
-
-    Les cles exposees refletent le mode choisi : le code appelant doit
-    detecter le mode (ex. `'seq_corr' in summary[...]`).
+    Playlist sans labels :
+          {} (aucune metrique automatique ; l'evaluation d'une playlist
+          sans labels releve de l'ecoute humaine, cf.
+          docs/evaluation_protocol.md).
     """
     names = [str(n) for n in names]
 
-    # --- Mode sans genre : metriques sequentielles ---
+    # --- Playlist sans labels : aucune metrique automatique ---
     if not has_genre_labels(names):
-        print(f"\n=== {model_name} : playlist SANS genres etiquetes ===")
+        print(f"\n=== {model_name} : playlist SANS labels de genre ===")
         print("Convention 'genre__titre' absente (ou un seul genre) :")
         print("kNN-genre / AUC-genre / matrice de confusion non definies.")
-        print("Metriques sequentielles (numeros proches = sonorites proches) :")
-        return sequential_report(names, sim, verbose=True)
+        print("L'evaluation d'une playlist sans labels releve de l'ecoute "
+              "humaine (cf. docs/evaluation_protocol.md).")
+        return {}
 
-    # --- Mode etiquete (Playlist_Test) : metriques genre ---
+    # --- Playlist etiquetee (Playlist_Test) : metriques genre ---
     labels = _genre_labels(names)
     genres = sorted(set(labels))
     chance = 1.0 / len(genres)
@@ -288,8 +228,8 @@ def geometry_report(model_name, names, sim):
 # %% Cellule 4-B - Blanchiment PCA / ZCA + metriques associees
 # Ces utilitaires ne dependent d'aucun modele et s'appliquent aux embeddings
 # deja en memoire. Ils servent a diagnostiquer l'anisotropie (cas typique :
-# Party house ou la cosine est quasi-plate). Les deux blanchiments renvoient
-# des lignes L2-normalisees pour rester compatibles avec `compute_sim`.
+# cosine quasi-plate). Les deux blanchiments renvoient des lignes
+# L2-normalisees pour rester compatibles avec `compute_sim`.
 def _l2_normalize_rows(x, dtype=np.float32):
     """Normalisation L2 ligne par ligne, robuste aux lignes nulles."""
     x = np.asarray(x, dtype=np.float64)
@@ -349,32 +289,6 @@ def whiten_zca(embeddings, eps=1e-8):
     return _l2_normalize_rows(z)
 
 
-def sequential_auc(names, sim, w=5):
-    """AUC "paires proches vs paires eloignees" sur l'ordre numerique.
-
-    Positif  = `|i-j| <= w` dans l'ordre naturel (`sorted_index(by='name')`).
-    Negatif  = tout le reste. AUC 1.0 = les voisins numeriques sont bien plus
-    similaires que le hasard, 0.5 = non informatif.
-    """
-    names = [str(n) for n in names]
-    n = len(names)
-    if n < 3:
-        return float("nan")
-    perm = sorted_index(names, by="name")
-    sim_ord = np.asarray(sim)[np.ix_(perm, perm)]
-    iu = np.triu_indices(n, k=1)
-    d = np.abs(iu[0] - iu[1])
-    pos = d <= w
-    n_pos = int(pos.sum())
-    n_neg = int((~pos).sum())
-    if n_pos == 0 or n_neg == 0:
-        return float("nan")
-    s = sim_ord[iu]
-    ranks = rankdata(s)
-    r_pos = float(ranks[pos].sum())
-    return (r_pos - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg)
-
-
 def _fmt_metric(x, width=10, prec=3):
     """Format aligne, `--` pour NaN / non-numerique."""
     try:
@@ -387,7 +301,7 @@ def _fmt_metric(x, width=10, prec=3):
 
 
 def whitening_report(model_name, embeddings, names,
-                     n_components=None, w=5, verbose=True):
+                     n_components=None, verbose=True):
     """Compare 4 variantes des MEMES embeddings et recalcule les metriques.
 
     Variantes :
@@ -396,15 +310,22 @@ def whitening_report(model_name, embeddings, names,
       - "pca"      : `whiten_pca` (+L2)
       - "zca"      : `whiten_zca` (+L2)
 
-    Metriques (mode auto par playlist) :
-      - etiquetee     : {knn@1, knn@5, auc}
-      - non etiquetee : {seq_corr, seq_knn@1, seq_knn@5, seq_auc}
+    Metriques (uniquement sur playlist etiquetee par genre) :
+          {knn@1, knn@5, auc}
 
-    Retourne `{variant: {metric: value}}`.
+    Retourne `{variant: {metric: value}}`, ou `{}` si la playlist n'a pas de
+    labels de genre (evaluation alors hors metriques automatiques, cf.
+    docs/evaluation_protocol.md).
     """
     names = [str(n) for n in names]
-    use_genre = has_genre_labels(names)
-    labels = _genre_labels(names) if use_genre else None
+    if not has_genre_labels(names):
+        if verbose:
+            print(f"\n=== Whitening - {model_name} ===")
+            print("Playlist SANS labels de genre : aucune metrique "
+                  "automatique (cf. docs/evaluation_protocol.md).")
+        return {}
+
+    labels = _genre_labels(names)
 
     variants = {
         "raw": np.asarray(embeddings, dtype=np.float32),
@@ -416,24 +337,14 @@ def whitening_report(model_name, embeddings, names,
     out = {}
     for tag, emb in variants.items():
         sim = compute_sim(emb)
-        if use_genre:
-            out[tag] = {
-                "knn@1": knn_same_genre(labels, sim, 1),
-                "knn@5": knn_same_genre(labels, sim, 5),
-                "auc": auc_same_genre(labels, sim),
-            }
-        else:
-            rep = sequential_report(names, sim, w=w, verbose=False)
-            out[tag] = {
-                "seq_corr": rep["seq_corr"],
-                "seq_knn@1": rep["seq_knn@1"],
-                "seq_knn@5": rep["seq_knn@5"],
-                "seq_auc": sequential_auc(names, sim, w=w),
-            }
+        out[tag] = {
+            "knn@1": knn_same_genre(labels, sim, 1),
+            "knn@5": knn_same_genre(labels, sim, 5),
+            "auc": auc_same_genre(labels, sim),
+        }
 
     if verbose:
-        mode = "genre" if use_genre else "sequentiel"
-        print(f"\n=== Whitening - {model_name} ({mode}, w={w}) ===")
+        print(f"\n=== Whitening - {model_name} (genre) ===")
         keys = list(next(iter(out.values())).keys())
 
         print(f"{'variant':>10s} " + " ".join(f"{k:>10s}" for k in keys))
@@ -453,10 +364,6 @@ def whitening_report(model_name, embeddings, names,
                     d = float("nan")
                 row.append(_fmt_metric(d))
             print(f"{tag:>10s} " + " ".join(row))
-
-        if not use_genre:
-            print(f"\nNote : seq_auc = AUC 'paires |i-j| <= {w}' "
-                  "vs le reste (1.0 = parfait, 0.5 = hasard).")
 
     return out
 
@@ -999,29 +906,35 @@ def build_explorer(results, k0=15):
         w_model, heat_live.element, w_song, w_k, radial_live.element])
 
 
-# %% Cellule 8 - Sweep de layer (genre OU sequentiel, choix automatique)
+# %% Cellule 8 - Sweep de layer (metriques genre)
 # Evalue chaque couche via les memes metriques que `geometry_report`, a
 # partir d'embeddings multi-layers produits par
 # `model_zoo.get_embeddings_all_layers`. Aucun forward n'est effectue ici.
 def sweep_layers_report(model_name, embeddings_by_layer, names,
                         use_centered=True, metric=None, verbose=True):
-    """Evalue chaque layer et retourne {layer_idx: {metriques}}.
+    """Evalue chaque layer et retourne {layer_idx: {metriques genre}}.
 
     - `embeddings_by_layer` : {layer_idx: (n_tracks, dim) array}. Les lignes
       sont supposees deja L2-normalisees.
     - `use_centered=True`   : applique `center_l2` avant `compute_sim`.
     - `metric=None`         : metrique de designation du "meilleur layer" ;
-      auto : `knn@1` si >= 2 genres, sinon `seq_corr`.
+      defaut : `knn@1`.
 
-    Les cles de chaque dict refletent le mode :
-      - etiquete  : {knn@1, knn@5, auc}
-      - non etiqu. : {seq_corr, seq_knn@1, seq_knn@5}
+    Playlist etiquetee (>= 2 genres) : {knn@1, knn@5, auc} par layer.
+    Playlist sans labels            : `{}` (aucune metrique automatique ;
+    cf. docs/evaluation_protocol.md).
     """
     names = [str(n) for n in names]
-    use_genre = has_genre_labels(names)
-    labels = _genre_labels(names) if use_genre else None
+    if not has_genre_labels(names):
+        if verbose:
+            print(f"\n=== Sweep layer - {model_name} ===")
+            print("Playlist SANS labels de genre : aucune metrique "
+                  "automatique (cf. docs/evaluation_protocol.md).")
+        return {}
+
+    labels = _genre_labels(names)
     if metric is None:
-        metric = "knn@1" if use_genre else "seq_corr"
+        metric = "knn@1"
 
     results = {}
     for layer_idx in sorted(embeddings_by_layer.keys()):
@@ -1029,24 +942,15 @@ def sweep_layers_report(model_name, embeddings_by_layer, names,
         if use_centered:
             emb = center_l2(emb)
         sim = compute_sim(emb)
-        if use_genre:
-            results[layer_idx] = {
-                "knn@1": knn_same_genre(labels, sim, 1),
-                "knn@5": knn_same_genre(labels, sim, 5),
-                "auc": auc_same_genre(labels, sim),
-            }
-        else:
-            seq = sequential_report(names, sim, verbose=False)
-            results[layer_idx] = {
-                "seq_corr": seq["seq_corr"],
-                "seq_knn@1": seq["seq_knn@1"],
-                "seq_knn@5": seq["seq_knn@5"],
-            }
+        results[layer_idx] = {
+            "knn@1": knn_same_genre(labels, sim, 1),
+            "knn@5": knn_same_genre(labels, sim, 5),
+            "auc": auc_same_genre(labels, sim),
+        }
 
     if verbose and results:
         tag = "centre + L2" if use_centered else "brut"
-        mode = "genre" if use_genre else "sequentiel"
-        print(f"\n=== Sweep layer - {model_name} ({tag}, {mode}) ===")
+        print(f"\n=== Sweep layer - {model_name} ({tag}, genre) ===")
         keys = list(next(iter(results.values())).keys())
         header = " ".join(f"{k:>10s}" for k in keys)
         print(f"{'layer':>6s} {header}")
@@ -1070,11 +974,9 @@ def sweep_layers_report(model_name, embeddings_by_layer, names,
 
 
 def plot_sweep_layers(results, model_name, display_=True):
-    """Trace les metriques disponibles en fonction du layer (plotly).
+    """Trace les metriques genre (knn@1, knn@5, auc) en fonction du layer.
 
-    Affiche uniquement les series presentes et non integralement NaN, ce qui
-    permet a la meme fonction de servir les playlists etiquetees (knn@1,
-    knn@5, auc) et non etiquetees (seq_corr, seq_knn@1, seq_knn@5).
+    Affiche uniquement les series presentes et non integralement NaN.
     """
     import plotly.graph_objects as go
 
@@ -1084,9 +986,6 @@ def plot_sweep_layers(results, model_name, display_=True):
         return None
 
     series_spec = [
-        ("seq_corr",   "#ff7f0e", "seq_corr (Spearman)"),
-        ("seq_knn@1",  "#1f77b4", "seq_kNN@1"),
-        ("seq_knn@5",  "#2ca02c", "seq_kNN@5"),
         ("knn@1",      "#1f77b4", "kNN@1"),
         ("knn@5",      "#2ca02c", "kNN@5"),
         ("auc",        "#d62728", "AUC"),

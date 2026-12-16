@@ -375,33 +375,27 @@ else:
         print(f"{k:3d}. {names[idx]}")
 
 
-# %% Cellule 13 - Evaluation
-# Deux familles de metriques, pour deux questions differentes.
-# On ne garde que celles qui sont (a) interpretables, (b) honnetement
-# referencees (valeur analytique connue OU null teste par permutation).
+# %% Cellule 13 - Evaluation : qualite de la geometrie (genre)
+# Metriques de qualite de la GEOMETRIE (comparaison inter-modeles, a
+# embedding fixe), sur la playlist etiquetee par genre :
 #
-# A. QUALITE DE LA GEOMETRIE (comparaison inter-modeles, a embedding fixe)
-#    - kNN "same genre" a k=1 et k=5 :
-#        fraction des k plus proches voisins (embedding) qui partagent le
-#        genre. 1.0 = parfait, ~1/N_genres = hasard.
-#    - AUC-genre :
-#        probabilite qu'une paire de meme genre soit plus similaire qu'une
-#        paire de genres differents. 1.0 = parfait, 0.5 = hasard. Plus robuste
-#        que la marge intra/inter (independante du nombre de genres et des
-#        seuils).
-#    - Matrice de confusion genre x genre : quelles paires de genres se
-#        confondent (utile pour diagnostiquer les niveaux de difficulte).
-#    (Pas de baseline aleatoire : sa valeur est analytique (kNN ~ 1/N, AUC 0.5).
-#     Pas de baseline MFCC : le choix du modele pre-entraine est tranche.)
+#   - kNN "same genre" a k=1 et k=5 :
+#       fraction des k plus proches voisins (embedding) qui partagent le
+#       genre. 1.0 = parfait, ~1/N_genres = hasard.
+#   - AUC-genre :
+#       probabilite qu'une paire de meme genre soit plus similaire qu'une
+#       paire de genres differents. 1.0 = parfait, 0.5 = hasard. Plus robuste
+#       que la marge intra/inter (independante du nombre de genres et des
+#       seuils).
+#   - Matrice de confusion genre x genre :
+#       quelles paires de genres se confondent (utile pour diagnostiquer les
+#       niveaux de difficulte).
 #
-# B. QUALITE DE L'ORDRE (sur le chemin produit en cellule 12)
-#    - Cout moyen consecutif : fluidite moyenne des transitions.
-#    - kNN preservation +/-w : les k plus proches voisins (embedding) d'un
-#        morceau restent-ils proches dans l'ordre final ?
-#    - Comparaison NULLE par permutations : memes embeddings, ordres
-#        aleatoires de meme taille -> z-score et percentile. C'est le juge
-#        honnete de "l'algo fait mieux que le hasard".
-#    (Spearman supprime : redondant avec le cout consecutif et kNN preservation.)
+# Ces metriques evaluent uniquement la capacite du modele a differencier les
+# genres sur un jeu etiquete. L'ordre d'une playlist est subjectif : aucune
+# metrique d'accord avec un ordre de reference n'est utilisee. L'evaluation
+# de l'ordre produit par `shortest_path` releve de l'ecoute humaine
+# (cf. docs/evaluation_protocol.md).
 
 sim = embeddings @ embeddings.T
 n = len(names)
@@ -411,8 +405,6 @@ genres_sorted = sorted(set(labels))
 n_genres = len(genres_sorted)
 chance = 1.0 / n_genres
 
-
-# --- Helpers Section A : qualite de la geometrie ---
 
 def knn_same_genre(labels, sim, k=1):
     """Fraction des k plus proches voisins (embedding) qui partagent le genre.
@@ -445,53 +437,10 @@ def auc_same_genre(labels, sim):
     return (r_pos - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg)
 
 
-# --- Helpers Section B : qualite de l'ordre ---
-
-def mean_consecutive_cost(order, sim):
-    """Cout moyen (1 - similarite) entre morceaux consecutifs de l'ordre."""
-    order = np.asarray(order)
-    return float((1.0 - sim[order[:-1], order[1:]]).mean())
-
-
-def knn_preservation(order, sim, k=5, w=5):
-    """Fraction des k plus proches voisins (embedding) retrouves dans +/-w positions."""
-    order = np.asarray(order)
-    pos_of = {idx: p for p, idx in enumerate(order)}
-    total, hits = 0, 0
-    for p, idx in enumerate(order):
-        neigh = np.argsort(-sim[idx])[1:k + 1]
-        for nbr in neigh:
-            if nbr in pos_of and abs(pos_of[nbr] - p) <= w:
-                hits += 1
-            total += 1
-    return hits / total if total else 0.0
-
-
-def permutation_null(sim, order_size, n_perm=1000, seed=0, k=5, w=5):
-    """Distribution NULLE : ordres aleatoires de meme taille, memes embeddings.
-
-    Aucune relance du modele : on permute uniquement des indices. Le resultat
-    sert a situer l'ordre observe par rapport au hasard (z-score, percentile),
-    pour le cout consecutif ET pour kNN preservation.
-    """
-    rng = np.random.default_rng(seed)
-    n = sim.shape[0]
-    keys = ("mean_cost", "knn_pres")
-    results = {key: np.empty(n_perm) for key in keys}
-    for p in range(n_perm):
-        if order_size == n:
-            order = rng.permutation(n)
-        else:
-            order = rng.choice(n, size=order_size, replace=False)
-        results["mean_cost"][p] = mean_consecutive_cost(order, sim)
-        results["knn_pres"][p] = knn_preservation(order, sim, k=k, w=w)
-    return results
-
-
 # ============================================================
-# A. Qualite de la geometrie (comparaison inter-modeles)
+# Qualite de la geometrie (comparaison inter-modeles)
 # ============================================================
-print("\n=== A. Qualite de la geometrie ===")
+print("\n=== Qualite de la geometrie ===")
 print("Repartition par genre :")
 for g in genres_sorted:
     print(f"  {g:15s}: {(labels == g).sum()} morceaux")
@@ -515,49 +464,6 @@ print("  " + " " * 15 + "".join(f"{g[:8]:>9s}" for g in genres_sorted))
 for i, g in enumerate(genres_sorted):
     row = "".join(f"{cm[i, j]:>9d}" for j in range(n_genres))
     print(f"  {g:15s}{row}")
-
-
-# ============================================================
-# B. Qualite de l'ordre (chemin produit en cellule 12)
-# ============================================================
-print("\n=== B. Qualite de l'ordre (chemin de la cellule 12) ===")
-
-_path = globals().get("path", None)
-
-if _path is None:
-    print("`path` non defini : renseigne START et END en cellule 12, "
-          "puis relance cette cellule.")
-else:
-    K_FOR_KNN = 5
-    W_FOR_KNN = 5
-
-    obs_mean_cost = mean_consecutive_cost(_path, sim)
-    obs_knn = knn_preservation(_path, sim, k=K_FOR_KNN, w=W_FOR_KNN)
-    null = permutation_null(sim, len(_path), n_perm=1000, seed=0,
-                            k=K_FOR_KNN, w=W_FOR_KNN)
-
-    def _fmt_lin(label, obs_v, null_v, higher_is_better):
-        mu, sd = null_v.mean(), null_v.std() + 1e-12
-        z = (obs_v - mu) / sd
-        pct = float(np.mean(null_v < obs_v))  # fraction du nul en dessous
-        if higher_is_better:
-            pct = 1.0 - pct
-        print(f"  {label:<28s} obs={obs_v:8.4f}  "
-              f"null={mu:8.4f}±{sd:.4f}  z={z:+7.2f}  pct={pct:.3f}")
-
-    print(f"Ordre evalue : {len(_path)} morceaux sur {n}")
-    # Cout moyen : plus petit = mieux (l'algo doit battre un ordre aleatoire).
-    _fmt_lin("Cout moyen consecutif", obs_mean_cost, null["mean_cost"], False)
-    # kNN preservation : plus grand = mieux.
-    _fmt_lin(f"kNN preservation (k={K_FOR_KNN},±{W_FOR_KNN})",
-             obs_knn, null["knn_pres"], True)
-
-    print("\nLecture :")
-    print("  - cout moyen : z << 0 et pct << 0.5 => l'algo fait mieux qu'un")
-    print("    ordre aleatoire (transitions plus fluides).")
-    print("  - kNN preservation : z >> 0 et pct >> 0.5 => l'ordre respecte")
-    print("    mieux les voisinages embedding que le hasard.")
-    print("  - Ceci ne mesure PAS 'ce qui te plait' : c'est un garde-fou.")
 
 
 # %% Cellule 14 - Outil interactif : voisinage top-k + heatmap globale
