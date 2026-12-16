@@ -1,34 +1,61 @@
 # Methodology
 
-> **Status:** partial — metric definitions are settled; the pipeline diagram
-> and the step-by-step details still need to be illustrated.
+> **Status:** partial — data preparation and embedding extraction are
+> documented; metric formulas and retained evaluation hyperparameters are
+> still to be frozen.
 >
 > **Missing information (to be completed later):**
-> - Pipeline diagram (SVG or ASCII).
-> - Mathematical formulas of the metrics.
-> - Retained hyperparameters (confirmed in the code, to be frozen here).
+> - Mathematical formulas of the metrics (Regime A).
+> - Retained evaluation metric hyperparameters (kNN k, AUC setup, threshold).
 
 ## Pipeline overview
 
-The pipeline has four phases:
+The pipeline has four phases; the disk artifacts of each phase are shown in
+the diagram below.
 
-1. **Audio preparation** — convert tracks to WAV (48 kHz by default in the
-   code) and derive a genre label from the source subfolder name
-   (`data_prep.build_wavs`). *Genre-labelled source subfolders are only
-   present for `playlist_test`* (see below).
-2. **Embedding extraction** — run the WAVs through a pre-trained model, with
-   a disk cache (`model_zoo.get_embeddings`, driven by the model facade
-   `available_models` / `load_model` / `unload_model`).
-3. **Similarity matrix** — cosine similarity on raw embeddings
-   (`benchmark_metrics.compute_sim`), with an optional centering + L2 step
-   (`benchmark_metrics.center_l2`).
+    playlist source folder (organised in genre subfolders for playlist_test)
+            │
+            ▼  data_prep.ensure_wavs / build_wavs  (ffmpeg, mono, 48 kHz)
+    data/wav/<playlist>__<selection>/<genre>__<stem>.wav
+            │
+            ▼  model_zoo.get_embeddings(model, wav_dir, tag)   [disk-cached]
+    data/embeddings/<model>/<tag>/<embed_cfg>/embeddings.npy   (n_tracks × dim, L2-normalised)
+                             …/names.npy, …/meta.json
+            │
+            ▼  benchmark_metrics.compute_sim(embeddings)
+    cosine similarity matrix (n_tracks × n_tracks)
+            │
+            ├─ optional: benchmark_metrics.center_l2 (recomputed at read time, never cached)
+            ▼
+    evaluation
+      • Regime A (genre-labelled, playlist_test only): kNN@1/5, AUC, confusion, heatmap
+      • reference: human listening on pairwise similarities
+
+Each phase in detail:
+
+1. **Audio preparation** — `data_prep.ensure_wavs` / `build_wavs` converts
+   each selected audio file to mono WAV (ffmpeg, 48 kHz default in the
+   signature). The genre label comes from the source subfolder name and is
+   carried into the output filename (`<genre>__<stem>.wav`); the output
+   directory is flat. *Genre-labelled source subfolders are only present
+   for `playlist_test`* (see below). Input: playlist folder (optionally a
+   subselection of subfolders); supported formats `.mp3`, `.m4a`, `.wav`,
+   `.flac`, `.aac`. Output: `data/wav/<tag>/<genre>__<stem>.wav`, where
+   `tag` is produced by `selection_tag`.
+2. **Embedding extraction** — `model_zoo.get_embeddings(model, wav_dir,
+   tag)` runs the WAVs through a pre-trained model and writes a disk cache.
+   Input: the WAV directory + `playlist_tag`. Output:
+   `data/embeddings/<model>/<tag>/<embed_cfg>/embeddings.npy`
+   (L2-normalised `(n_tracks, dim)`), plus `names.npy` and `meta.json`.
+   Multi-layer sweep and per-chunk variants live in separate caches (see
+   “Embedding extraction”).
+3. **Similarity matrix** — `benchmark_metrics.compute_sim(embeddings)` (raw
+   cosine), with an optional `center_l2` step that is recomputed at read
+   time and never cached.
 4. **Evaluation** — genre-retrieval metrics (Regime A), meaningful only on
    the genre-labelled `playlist_test` set, plus **human listening on
    similarities**, the reference evaluation of the tool's actual purpose
    (see `docs/evaluation_protocol.md`).
-
-> **To be completed:** add a pipeline diagram and a paragraph describing each
-> phase (inputs, outputs, disk artifacts).
 
 ## Data preparation
 
@@ -86,22 +113,87 @@ genre subfolders — see “Metrics — Regime A (genre-labeled)” below.
 
 ## Embedding extraction
 
-The `notebooks/model_zoo.py` module exposes a common facade:
+The `notebooks/model_zoo.py` module is the single “model” dependency of the
+benchmark. Public facade:
 
-- `available_models` — list of available models.
-- `load_model` / `unload_model` — memory management (load / release).
-- `_iter_chunks`, `_select_hidden`, `_musicfm_to_tensor`, `_extract_all_layers`
-  — internal helpers (audio chunking, layer selection).
+- `available_models()` — list the registered model names.
+- `load_model(name)` / `unload_model(name)` — lazy load (auto-download of
+  weights from HuggingFace on first call) and explicit release (RAM + VRAM).
+  Loads are cached (`_LOADED`) for the lifetime of the process.
+- `get_embeddings(model_name, wav_dir, playlist_tag, force=False)` — main
+  entry point. Returns `(embeddings, names)` where `embeddings` is the
+  L2-normalised `(n_tracks, dim)` matrix. Uses the disk cache unless
+  `force=True`.
+- `get_embeddings_all_layers(model_name, wav_dir, playlist_tag, force=False,
+  layers=None)` — multi-layer sweep (MERT / MusicFM). One forward per chunk
+  yields every hidden state; returns `({layer_idx: (n_tracks, dim)}, names,
+  layers)` and lives in a cache that is **independent of `embed_cfg["layer"]`**,
+  so switching the mono-layer index never invalidates a sweep and vice versa.
+- `get_embeddings_with_chunks(model_name, wav_dir, playlist_tag, force=False)`
+  — chunk-level variant (CLAP family only, per `_EMBED_CHUNKERS`). Returns
+  `(chunks, embeddings, names)`; chunks are L2-normalised per line. Stored in
+  a dedicated `chunks/` sub-folder, independent of the mean cache.
 - `cache_dir`, `cache_dir_all_layers`, `cache_dir_chunks` — disk cache
-  locations (raw, all-layers, chunks).
+  locations.
+
+Internal helpers (not part of the contract): `_iter_chunks`, `_select_hidden`,
+`_musicfm_to_tensor`, `_extract_all_layers`, per-family embedders
+(`_embed_clap`, `_embed_hidden_states`, `_embed_muq`, `_embed_musicfm`).
+
+### Evaluated models
+
+`MODELS` in `model_zoo` registers six models. Each entry fixes `model_id`,
+`dim` and `embed_cfg`. `embed_cfg` encodes only what changes the embeddings:
+`sr`, `chunk_sec`, `pool` (part of the cache key, descriptive — see the
+`clap_pool` note below) and `layer` when the model exposes hidden states.
+
+| Name | `model_id` | sr | window (`chunk_sec`) | per-chunk pooling | layer | dim |
+|------|------------|----|----------------------|-------------------|-------|-----|
+| `clap` | `laion/clap-htsat-unfused` | 48 kHz | 10 s | `pooler_output` (default) / `mean_hidden` opt-in | – | 512 |
+| `larger_clap_music` | `laion/larger_clap_music` | 48 kHz | 10 s | `pooler_output` (default) / `mean_hidden` opt-in | – | 512 |
+| `mert_95m` | `m-a-p/MERT-v1-95M` | 24 kHz | 10 s | mean over T of hidden states | -1 (last) | 768 |
+| `mert_330m` | `m-a-p/MERT-v1-330M` | 24 kHz | 10 s | mean over T of hidden states | -1 (last) | 1024 |
+| `muq_large` | `OpenMuQ/MuQ-large-msd-iter` | 24 kHz | 30 s | mean over T of hidden states | -1 (last) | 1024 |
+| `musicfm` | `minzwon/MusicFM` | 24 kHz | 30 s | mean over T of layer-10 hidden states | 10 | 1024 |
+
+Chunking and aggregation (per track):
+
+- The WAV is loaded with librosa at the model’s `sr`.
+- It is split into `chunk_sec`-second windows.
+- CLAP: last chunk is kept as-is (no padding). MERT / MuQ / MusicFM: chunks
+  are zero-padded to `chunk_sec` and a trailing chunk shorter than **1 s** is
+  dropped.
+- Per-chunk embeddings are **arithmetic-averaged**, then the mean is
+  L2-normalised per track — so downstream cosine similarity is a plain dot
+  product.
+
+CLAP pooling option: `model_kwargs["clap_pool"]` (per-model inference option,
+not part of `embed_cfg`) selects `"pooler"` (default, historical behaviour)
+or `"mean_hidden"` (mean-pool of the last hidden states, then
+`audio_projection`). Because `model_kwargs` is part of the cache key,
+switching the option creates a dedicated cache sub-folder (`_model_kwargs_slug`)
+without invalidating the default one; only the pooling changes, the weights
+are shared. Note that the `pool` key of `embed_cfg` is retained for cache-key
+clarity but is not read by any embedder — the actual CLAP pooling is
+`clap_pool` in `model_kwargs`.
+
+See also the “Evaluated models” table in `results.md` for the models
+actually evaluated with their final scores.
 
 **Cache strategy:** the disk cache stays **raw** — centering is recomputed at
 read time and never stored, which makes the `USE_CENTERED_SIM` toggle
-non-invalidating (cf. `notebooks/Documentation.md`).
+non-invalidating (cf. `notebooks/Documentation.md`). Folder layout:
 
-> **To be completed:** detailed table of the evaluated models and their
-> preprocessing (audio window, sample rate, max length, pooling). See also
-> the “Evaluated models” table in `results.md`.
+- mono-layer: `data/embeddings/<model>/<tag>/<embed_cfg>/[<model_kwargs>]/`
+  → `embeddings.npy`, `names.npy`, `meta.json` (validated against `model_id`,
+  `embed_cfg`, `model_kwargs`, `EMBED_VERSION`).
+- multi-layer: same folder scheme but `embed_cfg` **without** `layer`; files
+  `embeddings_all_layers.npz` and `meta_all_layers.json`.
+- chunks: `…/chunks/` with `chunks.npy`, `chunk_offsets.npy`, `names.npy`,
+  `embeddings.npy`, `meta.json` (`CHUNKS_VERSION`).
+
+`embed_cfg` never contains metric parameters (`k`, AUC setup, threshold):
+changing an evaluation parameter never invalidates an embedding cache.
 
 ## Similarity matrix
 
