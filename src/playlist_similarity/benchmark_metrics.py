@@ -1,102 +1,69 @@
 # %% [markdown]
 # # Benchmark metrics
 #
-# Metriques et visualisations **sans dependance aux modeles**.
+# Model-free metrics and visualisations for a single playlist:
 #
-#   - Cellule A : qualite de la geometrie (kNN-genre, AUC-genre, matrice de
-#     confusion) - cf. cellule 13 de `Traitement_Playlist.py`.
-#   - Cellule B : heatmap cosinus + radial plot top-k (cellule 14).
-#   - Cellule C : sweep de layer (metriques par couche a partir d'embeddings
-#     multi-layers produits par `model_zoo.get_embeddings_all_layers`).
-#   - Cellule D : blanchiment PCA / ZCA avec recalcul des memes metriques
-#     (genre) pour diagnostiquer l'anisotropie des embeddings.
-#   - Cellule E : variantes "chunks" (Axis 1) - similarite fine-grained
-#     (MaxSim, top-k mean sur la matrice inter-chunks) a partir des chunks
-#     par morceau fournis par `model_zoo.get_embeddings_with_chunks`.
+# - Cell 2   : tolerant name parsing and natural sorting.
+# - Cell 3   : genre metrics (kNN-genre, AUC-genre, confusion matrix).
+# - Cell 4   : geometry quality report.
+# - Cell 4-B : PCA / ZCA whitening diagnostics.
+# - Cell 4-C : chunk-level similarity variants.
+# - Cell 5   : cosine heatmap.
+# - Cell 6   : radial top-k neighbours plot.
+# - Cell 7   : multi-model explorer widget.
+# - Cell 8   : layer sweep.
 #
-# **Portee des metriques :** les metriques genre (kNN-genre, AUC-genre,
-# matrice de confusion) requierent une playlist etiquetee par genre (noms
-# au format `genre__titre`, au moins deux genres distincts, ex.
-# `Playlist_Test`). Sur une playlist sans labels (ex. `Party house`), ces
-# metriques n'ont pas de sens et ne sont pas calculees. L'ordre d'une
-# playlist etant subjectif, aucune metrique d'accord avec un ordre de
-# reference n'est utilisee (cf. docs/methodology.md et
-# docs/evaluation_protocol.md) ; l'evaluation se fait alors par ecoute
-# humaine.
-#
-# Le tri des affichages (heatmap, radial, ...) reste automatique :
-# `(genre, titre)` si etiquetee, sinon ordre numerique naturel du titre
-# (`natural_key`). C'est un choix de presentation, pas une metrique.
-#
-# Utilise `find_track` de `data_prep`. `data_prep.parse_name` reste strict
-# pour les playlists etiquetees ; ce module ne l'appelle plus (il dispose de
-# `split_name`, tolerant a l'absence de separateur).
+# Genre metrics require a labelled playlist (names formatted as
+# `genre__title`, at least two distinct genres). Order-based metrics are
+# not used (see docs/methodology.md and docs/evaluation_protocol.md).
 
-# %% Cellule 1 - Imports
+# %% Cell 1 - Imports
 import re
 import numpy as np
 from scipy.stats import rankdata
 from IPython.display import display
 
-# Import de `find_track` :
-#   - mode package   : `from playlist_similarity import benchmark_metrics`
-#                      -> import relatif (data_prep n'est pas sur sys.path,
-#                         seul `src` l'est).
-#   - mode flat/noto : le dossier `src/playlist_similarity` est sur sys.path
-#                      -> import a plat (`from data_prep import find_track`).
-# Le try/except ImportError cible uniquement l'absence de l'un ou l'autre
-# nom, pas une erreur de data_prep lui-meme (pas de `except Exception`).
 try:
     from .data_prep import find_track
-except ImportError:  # pragma: no cover - chemin flat (usage notebook/ad hoc)
+except ImportError:  # flat layout (notebook / ad hoc usage)
     from data_prep import find_track
 
 
-# %% Cellule 2 - Parsing tolerant + tri naturel
+# %% Cell 2 - Tolerant parsing and natural sorting
 def split_name(name):
-    """Separe (genre, titre) avec tolerance a l'absence de separateur.
+    """Split `name` into (genre, title), tolerating a missing separator.
 
-    - `'genre__titre'` -> `('genre', 'titre')`
-    - `'titre'`        -> `('', 'titre')`     # Party house : pas de genre
+    - `'genre__title'` -> `('genre', 'title')`
+    - `'title'`        -> `('', 'title')`
 
-    Convention identique a `data_prep.parse_name` quand `__` est present,
-    mais ne leve jamais d'exception si `__` est absent.
+    Same convention as `data_prep.parse_name` when `__` is present, but
+    never raises when it is missing.
     """
-    genre, sep, titre = str(name).partition("__")
+    genre, sep, title = str(name).partition("__")
     if not sep:
         return "", str(name)
-    return genre, titre
+    return genre, title
 
 
 def _genre_labels(names):
-    """Vecteur des genres par morceau ('', si non etiquete)."""
+    """Return an array of genres, '' for unlabelled tracks."""
     return np.array([split_name(nm)[0] for nm in names])
 
 
 def has_genre_labels(names):
-    """True si AU MOINS 2 genres non vides distincts existent.
-
-    - Playlist etiquetee (Playlist_Test)           : True.
-    - Playlist a plat (Party house)                : False.
-    - Playlist mono-genre (un seul `genre` partout): False (metriques
-      genre triviales).
-    """
+    """True if at least two distinct non-empty genres are present."""
     labels = [g for g in (split_name(nm)[0] for nm in names) if g]
     return len(set(labels)) >= 2
 
 
 def natural_key(name):
-    """Cle de tri "naturelle" : premier entier du titre, sinon alpha.
+    """Sort key using the first integer in the title, alpha otherwise.
 
-    Le titre est la partie apres le dernier `__` s'il existe, sinon le nom
-    complet. Ainsi :
-        'track 10'        -> (0, 10, 'track 10')
-        'track 2'         -> (0,  2, 'track 2')   # se place AVANT 'track 10'
-        'Party house__7'  -> (0,  7, 'Party house__7')
-        'sans numero'     -> (1,  0, 'sans numero')  # tri alpha apres les num
+    The title is the part after the last `__` if it exists, else the full
+    name.
     """
-    _, titre = split_name(name)
-    target = titre if titre else str(name)
+    _, title = split_name(name)
+    target = title if title else str(name)
     m = re.search(r"\d+", target)
     if m is None:
         return (1, 0, str(name))
@@ -104,15 +71,14 @@ def natural_key(name):
 
 
 def sorted_index(names, by="auto"):
-    """Ordonne les indices 0..n-1 pour affichage coherent.
+    """Return the display order of indices 0..n-1.
 
-    - `by='auto'`  : `(genre, titre)` si >= 2 genres, sinon numerique naturel.
-    - `by='genre'` : `(genre, natural_key(titre))`.
-    - `by='name'`  : `natural_key(nom)` (playlist a plat).
+    - `by='auto'`  : (genre, natural_key(title)) if labelled, else natural
+      order of the title.
+    - `by='genre'` : (genre, natural_key(title)).
+    - `by='name'`  : natural_key(name).
 
-    Retourne un `np.ndarray` d'entiers utilisable directement dans
-    `sim[np.ix_(perm, perm)]`. Necessaire pour rendre les heatmaps
-    lisibles ; n'entre pas dans le calcul des metriques.
+    Purely for display; not used by any metric.
     """
     names = [str(n) for n in names]
     if by == "auto":
@@ -128,9 +94,9 @@ def sorted_index(names, by="auto"):
                     dtype=int)
 
 
-# %% Cellule 3 - Metriques genre (applicables uniquement aux playlists etiquetees)
+# %% Cell 3 - Genre metrics (labelled playlists only)
 def knn_same_genre(labels, sim, k=1):
-    """Fraction des k plus proches voisins (embedding) qui partagent le genre."""
+    """Fraction of the k nearest neighbours sharing the reference genre."""
     labels = np.asarray(labels)
     if len(labels) < 2:
         return float("nan")
@@ -140,7 +106,7 @@ def knn_same_genre(labels, sim, k=1):
 
 
 def auc_same_genre(labels, sim):
-    """AUC "meme genre" (Mann-Whitney). 1.0 = parfait, 0.5 = hasard."""
+    """AUC for same-genre pairs (Mann-Whitney). 1.0 = perfect, 0.5 = chance."""
     labels = np.asarray(labels)
     if len(labels) < 2:
         return float("nan")
@@ -157,7 +123,7 @@ def auc_same_genre(labels, sim):
 
 
 def confusion_matrix(labels, sim):
-    """Matrice genre reel x genre du + proche voisin."""
+    """Genre x genre confusion matrix of the nearest neighbour."""
     labels = np.asarray(labels)
     genres = sorted(set(labels))
     idx = {g: i for i, g in enumerate(genres)}
@@ -169,17 +135,15 @@ def confusion_matrix(labels, sim):
 
 
 def compute_sim(embeddings):
-    """Similarite cosinus = produit scalaire (embeddings deja normalisees)."""
+    """Cosine similarity as dot product (rows already L2-normalised)."""
     return embeddings @ embeddings.T
 
 
 def center_l2(embeddings):
-    """x -> (x - mean(x)) / ||x - mean(x)||, ligne par ligne.
+    """(x - mean(x)) / ||x - mean(x)||, row-wise.
 
-    Protection contre les vecteurs centres nuls (cas degenere) : le denominateur
-    est force a 1 pour ces lignes plutot que de produire des NaN.
-    Utilitaire partage : utilise par `sweep_layers_report` et par les cellules
-    du point d'entree (`Benchmark_Modeles.py`) pour comparer brut vs centre.
+    Zero-norm rows are left untouched (denominator forced to 1) to avoid
+    producing NaNs.
     """
     x = np.asarray(embeddings, dtype=np.float64)
     x = x - x.mean(axis=0, keepdims=True)
@@ -188,46 +152,37 @@ def center_l2(embeddings):
     return (x / norms).astype(np.float32)
 
 
-# %% Cellule 4 - Rapport qualite de geometrie (metriques genre)
+# %% Cell 4 - Geometry quality report
 def geometry_report(model_name, names, sim):
-    """Imprime le rapport et renvoie un dict de metriques genre.
+    """Print and return genre metrics for a labelled playlist.
 
-    Playlist etiquetee (>= 2 genres) :
-          {knn@1, knn@5, auc}
-    Playlist sans labels :
-          {} (aucune metrique automatique ; l'evaluation d'une playlist
-          sans labels releve de l'ecoute humaine, cf.
-          docs/evaluation_protocol.md).
+    Returns `{knn@1, knn@5, auc}` on a labelled playlist, `{}` otherwise.
     """
     names = [str(n) for n in names]
 
-    # --- Playlist sans labels : aucune metrique automatique ---
     if not has_genre_labels(names):
-        print(f"\n=== {model_name} : playlist SANS labels de genre ===")
-        print("Convention 'genre__titre' absente (ou un seul genre) :")
-        print("kNN-genre / AUC-genre / matrice de confusion non definies.")
-        print("L'evaluation d'une playlist sans labels releve de l'ecoute "
-              "humaine (cf. docs/evaluation_protocol.md).")
+        print(f"\n=== {model_name} : playlist without genre labels ===")
+        print("Genre metrics are undefined; evaluation is done by listening "
+              "(see docs/evaluation_protocol.md).")
         return {}
 
-    # --- Playlist etiquetee (Playlist_Test) : metriques genre ---
     labels = _genre_labels(names)
     genres = sorted(set(labels))
     chance = 1.0 / len(genres)
 
-    print(f"\n=== {model_name} : qualite de la geometrie ===")
-    print("Repartition par genre :")
+    print(f"\n=== {model_name} : geometry quality ===")
+    print("Tracks per genre:")
     for g in genres:
-        print(f"  {g:15s}: {(labels == g).sum()} morceaux")
-    print(f"Baseline hasard : AUC = 0.5, kNN@1 ~ {chance:.3f}")
+        print(f"  {g:15s}: {(labels == g).sum()} tracks")
+    print(f"Chance baseline: AUC = 0.5, kNN@1 ~ {chance:.3f}")
 
     k1 = knn_same_genre(labels, sim, 1)
     k5 = knn_same_genre(labels, sim, 5)
     auc = auc_same_genre(labels, sim)
-    print(f"  kNN@1 : {k1:.3f}   kNN@5 : {k5:.3f}   AUC : {auc:.3f}")
+    print(f"  kNN@1: {k1:.3f}   kNN@5: {k5:.3f}   AUC: {auc:.3f}")
 
     gs, cm = confusion_matrix(labels, sim)
-    print("Matrice de confusion (lignes = reel, cols = + proche voisin) :")
+    print("Confusion matrix (rows = true, cols = nearest neighbour):")
     print("  " + " " * 15 + "".join(f"{g[:8]:>9s}" for g in gs))
     for i, g in enumerate(gs):
         row = "".join(f"{cm[i, j]:>9d}" for j in range(len(gs)))
@@ -236,13 +191,9 @@ def geometry_report(model_name, names, sim):
     return {"knn@1": k1, "knn@5": k5, "auc": auc}
 
 
-# %% Cellule 4-B - Blanchiment PCA / ZCA + metriques associees
-# Ces utilitaires ne dependent d'aucun modele et s'appliquent aux embeddings
-# deja en memoire. Ils servent a diagnostiquer l'anisotropie (cas typique :
-# cosine quasi-plate). Les deux blanchiments renvoient des lignes
-# L2-normalisees pour rester compatibles avec `compute_sim`.
+# %% Cell 4-B - PCA / ZCA whitening diagnostics
 def _l2_normalize_rows(x, dtype=np.float32):
-    """Normalisation L2 ligne par ligne, robuste aux lignes nulles."""
+    """Row-wise L2 normalisation, zero-norm safe."""
     x = np.asarray(x, dtype=np.float64)
     norms = np.linalg.norm(x, axis=1, keepdims=True)
     norms[norms == 0] = 1.0
@@ -250,15 +201,11 @@ def _l2_normalize_rows(x, dtype=np.float32):
 
 
 def whiten_pca(embeddings, n_components=None, eps=1e-8):
-    """PCA whitening (+ renormalisation L2).
+    """PCA whitening followed by L2 renormalisation.
 
-    - Centrage, SVD, projection sur les `n_components` premieres directions.
-    - Chaque composante est divisee par l'ecart-type (racine de la variance
-      de la composante) => variance unitaire.
-    - `n_components=None` : `min(n_samples - 1, n_features, 128)`.
-      Un plafond est impose car blanchir toutes les dimensions amplifie le
-      bruit d'estimation quand `n_samples` est petit (Party house : 382).
-    - `eps` protege les variances nulles.
+    `n_components=None` defaults to `min(n_samples - 1, n_features, 128)`,
+    capping the number of whitened directions because whitening every
+    direction amplifies estimation noise when `n_samples` is small.
     """
     x = np.asarray(embeddings, dtype=np.float64)
     x = x - x.mean(axis=0, keepdims=True)
@@ -271,19 +218,17 @@ def whiten_pca(embeddings, n_components=None, eps=1e-8):
         n_components = min(n - 1, d, 128)
     k = int(max(1, min(n_components, vt.shape[0], d)))
 
-    z = x @ vt[:k].T                              # (n, k)
-    var = (s[:k] ** 2) / float(max(1, n - 1))     # eigenvalues de la cov
-    z = z / np.sqrt(np.maximum(var, eps))         # variance unitaire
+    z = x @ vt[:k].T
+    var = (s[:k] ** 2) / float(max(1, n - 1))
+    z = z / np.sqrt(np.maximum(var, eps))
     return _l2_normalize_rows(z)
 
 
 def whiten_zca(embeddings, eps=1e-8):
-    """ZCA whitening (+ renormalisation L2).
+    """ZCA whitening followed by L2 renormalisation.
 
-    Blanchiment dans l'espace original : `x_centred @ V diag(1/sqrt(lambda))
-    V^T`, ou `lambda`/`V` sont les valeurs/vecteurs propres de la covariance.
-    `lambda` est plancher a `eps` : les directions quasi-nulles (cas `n < d`,
-    typique Party house : 382 x 512) ne sont pas amplifiees a l'infini.
+    `eps` floors the eigenvalues so near-null directions (common when
+    `n_samples < n_features`) are not amplified to infinity.
     """
     x = np.asarray(embeddings, dtype=np.float64)
     x = x - x.mean(axis=0, keepdims=True)
@@ -292,48 +237,37 @@ def whiten_zca(embeddings, eps=1e-8):
         return _l2_normalize_rows(x)
 
     cov = (x.T @ x) / float(max(1, n - 1))
-    eigval, eigvec = np.linalg.eigh(cov)          # eigval croissants
+    eigval, eigvec = np.linalg.eigh(cov)
     eigval = np.maximum(eigval, eps)
-    # W = V diag(1/sqrt(lambda)) V^T  (V orthonormee -> W symetrique)
     w = (eigvec / np.sqrt(eigval)) @ eigvec.T
     z = x @ w
     return _l2_normalize_rows(z)
 
 
 def _fmt_metric(x, width=10, prec=3):
-    """Format aligne, `--` pour NaN / non-numerique."""
+    """Right-aligned float formatting; `--` for NaN or non-numeric."""
     try:
         xv = float(x)
     except (TypeError, ValueError):
         return f"{'--':>{width}s}"
-    if xv != xv:  # NaN
+    if xv != xv:
         return f"{'--':>{width}s}"
     return f"{xv:>{width}.{prec}f}"
 
 
 def whitening_report(model_name, embeddings, names,
                      n_components=None, verbose=True):
-    """Compare 4 variantes des MEMES embeddings et recalcule les metriques.
+    """Compare raw / centered / PCA / ZCA on the same embeddings.
 
-    Variantes :
-      - "raw"      : embeddings tels quels (supposes deja L2-normalises)
-      - "centered" : `center_l2` (retrait moyenne + renorm L2)
-      - "pca"      : `whiten_pca` (+L2)
-      - "zca"      : `whiten_zca` (+L2)
-
-    Metriques (uniquement sur playlist etiquetee par genre) :
-          {knn@1, knn@5, auc}
-
-    Retourne `{variant: {metric: value}}`, ou `{}` si la playlist n'a pas de
-    labels de genre (evaluation alors hors metriques automatiques, cf.
-    docs/evaluation_protocol.md).
+    Returns `{variant: {metric: value}}` on a labelled playlist, `{}`
+    otherwise.
     """
     names = [str(n) for n in names]
     if not has_genre_labels(names):
         if verbose:
             print(f"\n=== Whitening - {model_name} ===")
-            print("Playlist SANS labels de genre : aucune metrique "
-                  "automatique (cf. docs/evaluation_protocol.md).")
+            print("Playlist without genre labels: no automatic metric "
+                  "(see docs/evaluation_protocol.md).")
         return {}
 
     labels = _genre_labels(names)
@@ -363,7 +297,7 @@ def whitening_report(model_name, embeddings, names,
             row = " ".join(_fmt_metric(out[tag][k]) for k in keys)
             print(f"{tag:>10s} {row}")
 
-        print("\nDelta vs raw :")
+        print("\nDelta vs raw:")
         print(f"{'variant':>10s} "
               + " ".join(f"{'d_' + k:>10s}" for k in keys))
         for tag in ("centered", "pca", "zca"):
@@ -379,32 +313,20 @@ def whitening_report(model_name, embeddings, names,
     return out
 
 
-# %% Cellule 4-C - Variantes "chunks" (Axis 1 : fine-grained similarity)
-# Remplace la moyenne des 10-s par des agregations sur la matrice de
-# similarite INTER-CHUNKS S (m x n). Sert a tester si les chunks portent de
-# l'information que la moyenne ecrase (et si le centrage per-track aide).
+# %% Cell 4-C - Chunk-level similarity variants
+# Each variant aggregates the inter-chunk similarity matrix S (m x n)
+# differently:
 #
-# Chaque variante correspond a une agregation differente :
-#   - chunks_meank           : moyenne des k paires de chunks les plus
-#                              similaires, k = ceil(r * m * n). Recompense
-#                              les paires qui partagent des segments tres
-#                              proches meme si la moyenne globale est plate.
-#   - chunks_maxsim          : MaxSim ColBERT-style : pour chaque chunk de A,
-#                              max de sim avec les chunks de B, moyenne sur
-#                              A ; symetrise par moyenne avec B->A.
-#   - chunks_centered_*      : variante centree. Pour chaque morceau, on
-#                              retire a chaque chunk la moyenne des chunks
-#                              du morceau (a_i <- a_i - mean(chunks_A)),
-#                              SANS renormaliser (renormer amplifierait le
-#                              bruit des chunks proches du centre, cf. Axis 1).
-#   - chunks_nointro_maxsim  : MaxSim apres avoir jete les 2 premiers chunks
-#                              (intros generiques -> biais de similarite).
+#   - chunks_meank           : mean of the top-k entries of S (k = ceil(r*m*n)).
+#   - chunks_maxsim          : ColBERT-style MaxSim, symmetrised.
+#   - chunks_centered_*      : same, after removing each track's mean chunk.
+#                              Chunks are NOT renormalised: renormalising
+#                              would amplify the noise of chunks close to
+#                              the track's centre.
+#   - chunks_nointro_maxsim  : MaxSim after dropping the first 2 chunks.
 #
-# Le parametre `r` (fraction top-k) est configurable via `CHUNK_TOPK_R`
-# dans Benchmark_Modeles.py (defaut 0.1).
-#
-# Toutes ces variantes consomment des chunks fournis par
-# `model_zoo.get_embeddings_with_chunks` (L2-normalises par ligne).
+# All variants consume chunks produced by
+# `model_zoo.get_embeddings_with_chunks` (L2-normalised per row).
 
 CHUNK_VARIANTS = (
     "chunks_meank",
@@ -416,7 +338,7 @@ CHUNK_VARIANTS = (
 
 
 def _chunks_normalize(chunks):
-    """L2-normalise chaque ligne d'un (m, d) array. No-op si deja norme."""
+    """Row-wise L2 normalisation; no-op if `chunks` is None or empty."""
     if chunks is None:
         return chunks
     arr = np.asarray(chunks, dtype=np.float32)
@@ -428,13 +350,7 @@ def _chunks_normalize(chunks):
 
 
 def _center_chunks(chunks):
-    """Centrage per-track : a_i <- a_i - mean(chunks_A), sans renormaliser.
-
-    Applique apres L2-normalisation par chunk (les chunks fournis par le
-    cache sont deja unitaires). Le resultat n'est PAS renormalise : les
-    chunks proches du centre du morceau deviennent de petits vecteurs et
-    seraient amplifies si on forcait leur norme a 1 (cf. Axis 1).
-    """
+    """Remove the track's mean chunk without renormalising."""
     arr = np.asarray(chunks, dtype=np.float32)
     if arr.size == 0 or arr.shape[0] == 0:
         return arr
@@ -443,11 +359,7 @@ def _center_chunks(chunks):
 
 
 def _chunks_drop_intro(chunks, n_skip=2):
-    """Jette les `n_skip` premiers chunks (intros generiques).
-
-    Conserve toute la liste si le morceau a <= n_skip chunks (au moins 1
-    chunk survit dans tous les cas).
-    """
+    """Drop the first `n_skip` chunks (generic intros). Keeps >= 1 chunk."""
     arr = np.asarray(chunks, dtype=np.float32)
     if arr.shape[0] <= n_skip:
         return arr
@@ -455,17 +367,7 @@ def _chunks_drop_intro(chunks, n_skip=2):
 
 
 def _chunks_prepare(chunks, centered=False, skip_intro=0):
-    """Prepare un morceau pour une variante chunks.
-
-    Ordre :
-      1. skip_intro       : jetter les N premiers chunks (intros), si N>0.
-      2. normalize        : L2-normaliser chaque chunk (cosine ready).
-      3. centered         : centrage per-track (a_i <- a_i - mean), SANS
-                            renormaliser.
-
-    Le centrage s'applique sur des chunks DEJA normalises (semantique :
-    retirer la composante commune du morceau sans amplifier le bruit).
-    """
+    """Prepare a track's chunks for a variant: skip, normalize, center."""
     arr = np.asarray(chunks, dtype=np.float32)
     if skip_intro:
         arr = _chunks_drop_intro(arr, n_skip=skip_intro)
@@ -476,10 +378,7 @@ def _chunks_prepare(chunks, centered=False, skip_intro=0):
 
 
 def _chunk_sim_meank(A, B, r=0.1):
-    """Top-k mean de la matrice inter-chunks S (m x n).
-
-    k = max(1, ceil(r * m * n)). k = m * n donne la moyenne brute de S.
-    """
+    """Mean of the top-k entries of the inter-chunk matrix S."""
     if A.shape[0] == 0 or B.shape[0] == 0:
         return float("nan")
     S = A @ B.T
@@ -493,12 +392,7 @@ def _chunk_sim_meank(A, B, r=0.1):
 
 
 def _chunk_sim_maxsim(A, B):
-    """MaxSim symetrique (ColBERT-style) sur la matrice inter-chunks S.
-
-    a2b = moyenne sur les chunks de A du max de sim avec B.
-    b2a = moyenne sur les chunks de B du max de sim avec A.
-    Symetrisation = moyenne (a2b + b2a) / 2.
-    """
+    """Symmetric MaxSim (ColBERT-style): mean of (a->b + b->a) / 2."""
     if A.shape[0] == 0 or B.shape[0] == 0:
         return float("nan")
     S = A @ B.T
@@ -508,21 +402,15 @@ def _chunk_sim_maxsim(A, B):
 
 
 def _chunks_pair_sim_matrix(chunks_list, kind, r=0.1):
-    """Calcule une matrice de similarite (n, n) a partir de chunks par track.
+    """Build the (n, n) similarity matrix from per-track chunks.
 
-    `chunks_list` : list[np.ndarray], chaque element (m_i, dim).
-    `kind`        : une des `CHUNK_VARIANTS`.
-    `r`           : fraction top-k pour `*meank` (defaut 0.1).
-
-    La diagonale est forcee a 1.0 (convention cosine self-sim), ce qui
-    garantit que `i` n'est jamais son propre plus proche voisin dans les
-    tris en aval (kNN, local scaling, diffusion, ...).
+    The diagonal is 1.0 so a track is never its own nearest neighbour.
     """
     kind_l = str(kind).lower()
     if kind_l not in CHUNK_VARIANTS:
         raise ValueError(
-            f"variante chunks inconnue : {kind!r}. "
-            f"Attendu : une des {CHUNK_VARIANTS}.")
+            f"unknown chunk variant: {kind!r}. "
+            f"Expected one of {CHUNK_VARIANTS}.")
 
     n = len(chunks_list)
     centered = "centered" in kind_l
@@ -557,30 +445,10 @@ def _chunks_pair_sim_matrix(chunks_list, kind, r=0.1):
 
 def get_sim_variant(embeddings, variant="raw", n_components=None,
                     chunks=None, chunks_topk_r=0.1):
-    """Matrice de similarite pour une variante de representation.
+    """Return the similarity matrix for a representation variant.
 
-    Dispatcher utilise par les cellules 7 et 7-B du point d'entree
-    (`Benchmark_Modeles.py`) pour basculer l'exploration visuelle et le
-    top des paires sur une autre representation des MEMES embeddings (ou
-    sur les chunks par morceau, cf. Axis 1).
-
-    Variantes "embeddings" (ignorent `chunks`) :
-      - "raw"      : embeddings tels quels (supposes deja L2-normalises)
-      - "centered" : `center_l2` (retrait moyenne + renorm L2)
-      - "pca"      : `whiten_pca` (+L2), `n_components` transmis
-      - "zca"      : `whiten_zca` (+L2)
-
-    Variantes "chunks" (necessitent `chunks=` non-None) :
-      - "chunks_meank"           : top-k mean de S, k = ceil(r * m * n)
-      - "chunks_centered_meank"  : idem + centrage per-track
-      - "chunks_maxsim"          : MaxSim symetrique
-      - "chunks_centered_maxsim" : MaxSim + centrage per-track
-      - "chunks_nointro_maxsim"  : MaxSim en jetant les 2 premiers chunks
-
-    `chunks` : list[np.ndarray], chaque element (m_i, dim) L2-normalise
-        (sortie de `model_zoo.get_embeddings_with_chunks`). Ignore pour les
-        variantes "embeddings".
-    `chunks_topk_r` : fraction top-k pour les variantes `*meank`.
+    Embedding variants: 'raw', 'centered', 'pca', 'zca'.
+    Chunk variants: any name in `CHUNK_VARIANTS` (requires `chunks`).
     """
     v = str(variant).lower()
     if v in ("raw", "centered", "pca", "zca"):
@@ -597,20 +465,19 @@ def get_sim_variant(embeddings, variant="raw", n_components=None,
     if v in CHUNK_VARIANTS:
         if chunks is None:
             raise ValueError(
-                f"variante {variant!r} requiert `chunks=` (liste par "
-                "morceau d'arrays (m_i, dim) L2-normalises ; cf. "
-                "`model_zoo.get_embeddings_with_chunks`).")
+                f"variant {variant!r} requires `chunks=` "
+                "(see `model_zoo.get_embeddings_with_chunks`).")
         return _chunks_pair_sim_matrix(chunks, v, r=chunks_topk_r)
 
     raise ValueError(
-        f"variante inconnue {variant!r} "
-        f"(attendu : 'raw', 'centered', 'pca', 'zca', ou une des "
+        f"unknown variant {variant!r} "
+        f"(expected 'raw', 'centered', 'pca', 'zca', or one of "
         f"{CHUNK_VARIANTS})")
 
 
-# %% Cellule 5 - Heatmap globale (tri auto : genre OU ordre numerique)
+# %% Cell 5 - Cosine heatmap
 def _build_heatmap_figure(names, sim, title=None):
-    """Construit la heatmap et retourne le `go.Figure` (sans l'afficher)."""
+    """Build the heatmap figure without displaying it."""
     import plotly.graph_objects as go
 
     names = [str(n) for n in names]
@@ -620,9 +487,9 @@ def _build_heatmap_figure(names, sim, title=None):
 
     if title is None:
         if has_genre_labels(names):
-            title = "Similarite cosinus (triee par genre et titre)"
+            title = "Cosine similarity (sorted by genre and title)"
         else:
-            title = "Similarite cosinus (triee par ordre numerique)"
+            title = "Cosine similarity (sorted by numeric title)"
 
     fig = go.Figure(go.Heatmap(
         z=S, x=names_sorted, y=names_sorted, colorscale="Viridis",
@@ -637,12 +504,11 @@ def _build_heatmap_figure(names, sim, title=None):
 
 
 def plot_heatmap(names, sim, title=None):
-    # `display(fig)` (et non `fig.show()`) : respecte un contexte
-    # `with output:` / `widgets.Output`, indispensable pour les widgets.
+    """Display the cosine heatmap."""
     display(_build_heatmap_figure(names, sim, title=title))
 
 
-# %% Cellule 6 - Radial plot des k plus proches voisins
+# %% Cell 6 - Radial top-k neighbours plot
 def _build_radial(names, sim, query, k=15, model_label=None):
     import plotly.graph_objects as go
 
@@ -658,9 +524,8 @@ def _build_radial(names, sim, query, k=15, model_label=None):
 
     genres = sorted(set(labels[order]))
     if genres == [""]:
-        # Playlist sans genre : une seule couleur et une legende neutre.
         color = {"": "#1f77b4"}
-        legend_name = {"": "voisins"}
+        legend_name = {"": "neighbours"}
     else:
         palette = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728",
                    "#9467bd", "#8c564b", "#e377c2", "#7f7f7f"]
@@ -702,8 +567,8 @@ def _build_radial(names, sim, query, k=15, model_label=None):
 
     prefix = f"[{model_label}] " if model_label else ""
     layout = go.Layout(
-        title=(f"{prefix}Voisins de <b>{names[i]}</b><br>"
-               "<sup>rayon = 1 - similarite (fidele a la distance)</sup>"),
+        title=(f"{prefix}Neighbours of <b>{names[i]}</b><br>"
+               "<sup>radius = 1 - similarity</sup>"),
         template="plotly_white",
         xaxis=dict(visible=False, scaleanchor="y", scaleratio=1),
         yaxis=dict(visible=False),
@@ -712,12 +577,7 @@ def _build_radial(names, sim, query, k=15, model_label=None):
 
 
 def neighbors_widget(names, sim, k0=15, model_label=None):
-    """Dropdown reference + slider k, mise a jour EN PLACE (pas d'empilement).
-
-    Affiche directement (a appeler au niveau racine, PAS dans un autre
-    `widgets.Output`). Pour le benchmark multi-modeles, preferer
-    `build_explorer`.
-    """
+    """Dropdown + slider to explore the k nearest neighbours."""
     import ipywidgets as widgets
     import plotly.graph_objects as go
     import plotly.io as pio
@@ -727,10 +587,10 @@ def neighbors_widget(names, sim, k0=15, model_label=None):
 
     w_song = widgets.Dropdown(
         options=names, value=names[0],
-        description="Reference :", layout=widgets.Layout(width="650px"))
+        description="Reference:", layout=widgets.Layout(width="650px"))
     w_k = widgets.IntSlider(
         value=k0, min=3, max=max(3, min(40, len(names) - 1)),
-        description="Top k :", continuous_update=False)
+        description="Top k:", continuous_update=False)
 
     out = widgets.Output()
 
@@ -749,43 +609,25 @@ def neighbors_widget(names, sim, k0=15, model_label=None):
 
 
 def explore_model(model_name, names, sim, k0=15):
-    """Heatmap + widget top-k pour UN modele (a appeler au niveau racine)."""
+    """Heatmap + widget for a single model."""
     plot_heatmap(
         names, sim,
-        title=f"Similarite cosinus - {model_name}")
+        title=f"Cosine similarity - {model_name}")
     neighbors_widget(names, sim, k0=k0, model_label=model_name)
 
 
-# %% Cellule 7 - Explorateur complet multi-modeles (widget unique et stable)
+# %% Cell 7 - Multi-model explorer widget
 def build_explorer(results, k0=15):
-    """Construit UN arbre de widgets stable pour explorer plusieurs modeles.
+    """Build a single stable widget tree for multi-model exploration.
 
-    `results` : {model_name: {"names": [...], "sim": ndarray, ...}}.
+    `results` maps model names to `{"names": [...], "sim": ndarray}`.
+    The layout is:
 
-    Fonctionne indifferemment sur playlist etiquetee (tri par genre) et sur
-    playlist sans genre (tri numerique naturel).
+        [ Model ] -> [ heatmap ] -> [ Reference ] -> [ Top k ] -> [ radial ]
 
-    Structure (tous au niveau racine, AUCUN `Output` imbrique) :
-
-        [ Modele ]                         <- Dropdown
-        [ heatmap du modele courant ]      <- FigureWidget (maj en place)
-        [ Reference (morceau) ]            <- Dropdown
-        [ Top k ]                          <- IntSlider
-        [ radial des voisins ]             <- FigureWidget (maj en place)
-
-    - Changer de modele redessine heatmap + radial et met a jour les options
-      du Dropdown "Reference". La selection courante est CONSERVEE si la piste
-      existe encore dans le nouveau modele.
-    - Changer de morceau / de k redessine uniquement le radial.
-
-    Les deux figures sont des `go.FigureWidget` creees UNE SEULE FOIS puis
-    mises a jour EN PLACE (vidage + re-add dans un `batch_update`, layout
-    remplace) : aucun empilement, les menus ne bougent pas.
-
-    Si l'extension widget plotly est indisponible (IDE restreint), on retombe
-    sur un `Output` reutilise, vide a chaque rendu via `clear_output(wait=True)`.
-
-    Renvoie le `VBox` a passer a `display(...)`.
+    Figures are `FigureWidget` objects updated in place (through
+    `batch_update`) so nothing is ever stacked. If `FigureWidget` cannot be
+    built, an `Output` is reused instead and cleared on every render.
     """
     import ipywidgets as widgets
     import plotly.graph_objects as go
@@ -795,20 +637,20 @@ def build_explorer(results, k0=15):
 
     models = list(results.keys())
     if not models:
-        raise ValueError("`results` est vide : rien a explorer.")
+        raise ValueError("`results` is empty: nothing to explore.")
 
     first = models[0]
     first_names = [str(n) for n in results[first]["names"]]
 
     w_model = widgets.Dropdown(
-        options=models, value=first, description="Modele :",
+        options=models, value=first, description="Model:",
         layout=widgets.Layout(width="400px"))
     w_song = widgets.Dropdown(
-        options=first_names, value=first_names[0], description="Reference :",
+        options=first_names, value=first_names[0], description="Reference:",
         layout=widgets.Layout(width="650px"))
     w_k = widgets.IntSlider(
         value=k0, min=3, max=max(3, min(40, len(first_names) - 1)),
-        description="Top k :", continuous_update=False)
+        description="Top k:", continuous_update=False)
 
     state = {
         "names": first_names,
@@ -817,10 +659,10 @@ def build_explorer(results, k0=15):
     }
 
     def _heat_title():
-        suffix = ("triee par genre"
+        suffix = ("sorted by genre"
                   if has_genre_labels(state["names"])
-                  else "triee par ordre numerique")
-        return f"Similarite cosinus - {w_model.value} ({suffix})"
+                  else "sorted by numeric title")
+        return f"Cosine similarity - {w_model.value} ({suffix})"
 
     def _heat_figure():
         return _build_heatmap_figure(
@@ -833,20 +675,7 @@ def build_explorer(results, k0=15):
         return go.Figure(data=traces, layout=layout)
 
     class _LiveFigure:
-        """Figure mise a jour EN PLACE (aucun empilement de sorties).
-
-        Voie nominale : `go.FigureWidget`. On ne fait PAS `.data = fig.data`
-        (plotly refuse les traces dont les `uid` ne sont pas deja connus du
-        widget -> `ValueError` des que le nombre de traces change). On passe
-        par la sequence officielle, atomique grace a `batch_update()` :
-
-            data = ()                      # vidage accepte (cas trivial)
-            add_trace(trace) * N           # ajout des nouvelles traces
-            layout = fig.layout            # remplacement du layout
-
-        Repli si `FigureWidget` ne peut pas etre construit : un `Output`
-        reutilise, vide a chaque rendu via `clear_output(wait=True)`.
-        """
+        """Figure updated in place; falls back to an `Output` if needed."""
 
         def __init__(self, fig):
             self._widget = None
@@ -917,30 +746,21 @@ def build_explorer(results, k0=15):
         w_model, heat_live.element, w_song, w_k, radial_live.element])
 
 
-# %% Cellule 8 - Sweep de layer (metriques genre)
-# Evalue chaque couche via les memes metriques que `geometry_report`, a
-# partir d'embeddings multi-layers produits par
-# `model_zoo.get_embeddings_all_layers`. Aucun forward n'est effectue ici.
+# %% Cell 8 - Layer sweep
 def sweep_layers_report(model_name, embeddings_by_layer, names,
                         use_centered=True, metric=None, verbose=True):
-    """Evalue chaque layer et retourne {layer_idx: {metriques genre}}.
+    """Evaluate every layer with the same genre metrics as geometry_report.
 
-    - `embeddings_by_layer` : {layer_idx: (n_tracks, dim) array}. Les lignes
-      sont supposees deja L2-normalisees.
-    - `use_centered=True`   : applique `center_l2` avant `compute_sim`.
-    - `metric=None`         : metrique de designation du "meilleur layer" ;
-      defaut : `knn@1`.
-
-    Playlist etiquetee (>= 2 genres) : {knn@1, knn@5, auc} par layer.
-    Playlist sans labels            : `{}` (aucune metrique automatique ;
-    cf. docs/evaluation_protocol.md).
+    `embeddings_by_layer` maps layer indices to `(n_tracks, dim)` arrays
+    whose rows are already L2-normalised. Returns `{layer_idx: metrics}` or
+    `{}` on an unlabelled playlist.
     """
     names = [str(n) for n in names]
     if not has_genre_labels(names):
         if verbose:
-            print(f"\n=== Sweep layer - {model_name} ===")
-            print("Playlist SANS labels de genre : aucune metrique "
-                  "automatique (cf. docs/evaluation_protocol.md).")
+            print(f"\n=== Layer sweep - {model_name} ===")
+            print("Playlist without genre labels: no automatic metric "
+                  "(see docs/evaluation_protocol.md).")
         return {}
 
     labels = _genre_labels(names)
@@ -960,8 +780,8 @@ def sweep_layers_report(model_name, embeddings_by_layer, names,
         }
 
     if verbose and results:
-        tag = "centre + L2" if use_centered else "brut"
-        print(f"\n=== Sweep layer - {model_name} ({tag}, genre) ===")
+        tag = "centered + L2" if use_centered else "raw"
+        print(f"\n=== Layer sweep - {model_name} ({tag}, genre) ===")
         keys = list(next(iter(results.values())).keys())
         header = " ".join(f"{k:>10s}" for k in keys)
         print(f"{'layer':>6s} {header}")
@@ -973,27 +793,24 @@ def sweep_layers_report(model_name, embeddings_by_layer, names,
             best = max(results, key=lambda l: results[l][metric])
             m = results[best]
             extras = ", ".join(f"{k}={m[k]:.3f}" for k in keys if k != metric)
-            print(f"\nMeilleur layer ({metric}) : layer {best} "
+            print(f"\nBest layer ({metric}): layer {best} "
                   f"({metric}={m[metric]:.3f}, {extras})")
         else:
-            print(f"\n[mode sans genre] meilleur layer non designe "
-                  f"(metric {metric!r} absente).")
-        print("Note : 'layer 0' = sortie du feature extractor ; le dernier "
-              "index correspond a `layer=-1`.")
+            print(f"\n[no labels] best layer not selected "
+                  f"(metric {metric!r} absent).")
+        print("Note: 'layer 0' is the feature extractor output; the last "
+              "index is `layer=-1`.")
 
     return results
 
 
 def plot_sweep_layers(results, model_name, display_=True):
-    """Trace les metriques genre (knn@1, knn@5, auc) en fonction du layer.
-
-    Affiche uniquement les series presentes et non integralement NaN.
-    """
+    """Plot genre metrics across layers; skips series that are all NaN."""
     import plotly.graph_objects as go
 
     layers = sorted(results)
     if not layers:
-        print(f"[sweep] aucune couche a tracer pour {model_name}.")
+        print(f"[sweep] no layer to plot for {model_name}.")
         return None
 
     series_spec = [
@@ -1013,13 +830,13 @@ def plot_sweep_layers(results, model_name, display_=True):
             line=dict(color=color, width=2), marker=dict(size=8)))
 
     if len(fig.data) == 0:
-        print(f"[sweep] aucune serie numerique pour {model_name}.")
+        print(f"[sweep] no numeric series for {model_name}.")
         return None
 
     fig.update_layout(
-        title=f"Sweep layer - {model_name}",
+        title=f"Layer sweep - {model_name}",
         xaxis_title="Layer",
-        yaxis_title="Metrique (plus haut = mieux)",
+        yaxis_title="Metric (higher is better)",
         template="plotly_white",
         width=850, height=450)
     if display_:
