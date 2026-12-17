@@ -1,5 +1,32 @@
-# Regarde l'historique du fichier pour repérer le dernier commit sain
-git log --oneline -- pyproject.toml
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
 
-# Restaure la version d'avant le commit 1cf90e6
-git checkout 1cf90e6~1 -- pyproject.toml
+[project]
+name = "playlist-similarity"
+version = "0.1.0"
+description = "Benchmark of audio embedding models for playlist similarity"
+readme = "README.md"
+requires-python = ">=3.12.7"
+authors = [
+    { name = "Constant Boulnois", email = "constantboulnois@gmail.com" },
+]
+license = { text = "All rights reserved" }
+dependencies = [
+    "numpy",
+    "scipy",
+    "librosa",
+    "torch",
+    "transformers>=4.44,<4.48",
+    "huggingface-hub",
+    "plotly",
+    "ipywidgets",
+    "ipython",
+]
+
+[project.optional-dependencies]
+musicfm = ["torchaudio", "einops"]
+muq = ["muq", "easydict"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
