@@ -1,10 +1,5 @@
 # Case Study — Rejection of `larger_clap_music`
 
-> **Status:** **complete**. The previous "missing information" note (reconciling
-> "7 hypotheses" from the README text against the 5 rows of the table below) is
-> resolved: there are only 5 hypotheses, and the `README.md` has been corrected
-> accordingly.
-
 ## Context
 
 `laion/larger_clap_music` produced near-collinear embeddings

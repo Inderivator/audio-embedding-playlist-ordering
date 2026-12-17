@@ -133,7 +133,6 @@ their scores are in "Comparative results (raw vs centered + L2)".
 - Metric formulas → `docs/methodology.md`; scores → `docs/results.md`
   (figures: `plot_heatmap`, `confusion_matrix` in
   `src/playlist_similarity/benchmark_metrics.py`).
-- **todo:** remaining metrics and any per-artist analysis.
 
 **Regime B — Human-reference (`Party House`)**
 
