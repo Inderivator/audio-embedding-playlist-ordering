@@ -127,7 +127,12 @@ their scores are in "Comparative results (raw vs centered + L2)".
 
 - `kNN@1`, `kNN@5` — same-genre retrieval
 - `AUC` — same-genre separability over all pairs
-- Metric formulas → `docs/methodology.md`; scores → `docs/results.md`.
+- **Similarity heatmap** (tracks ordered by genre) and **same-genre confusion
+  matrix** — visual diagnostics showing which pairs of genres the embedding
+  conflates, i.e. where the errors concentrate.
+- Metric formulas → `docs/methodology.md`; scores → `docs/results.md`
+  (figures: `plot_heatmap`, `confusion_matrix` in
+  `src/playlist_similarity/benchmark_metrics.py`).
 - **todo:** remaining metrics and any per-artist analysis.
 
 **Regime B — Human-reference (`Party House`)**
@@ -150,11 +155,9 @@ listening comparison:
 - `permutation_null` — statistical baseline for consecutive-cost significance
 
 The protocol, its limits and the "small errors compound" discussion are owned
-by `docs/evaluation_protocol.md`.
-
-**todo:** write down the listening protocol actually used (which models, in
-which order, blind or AB comparison) and report the qualitative conclusions
-it led to — tracked in `docs/evaluation_protocol.md`.
+by `docs/evaluation_protocol.md` — including the listening protocol actually
+used (which models, in which order, blind or AB comparison) and the
+qualitative conclusions it led to.
 
 ---
 
@@ -215,8 +218,12 @@ playlist, produce an ordering that follows fine-grained musical proximity.
 The benchmark presented here is what decides which embedding model this
 application should be built on.
 
-**todo:** describe the current state of the reorderer (optimization objective,
-cost function, whether it is usable today) and link to it.
+A first experimental draft lives in `experiments/ordering_experiment.py`
+(`order_tracks_between`): given an embedding matrix and two fixed endpoint
+tracks (start/end indices), it orders the intermediate tracks between them so
+that consecutive similarities are as high as possible. This is an early
+prototype — an exploration of the ordering procedure, not the finished
+application, and not yet a validated deliverable.
 
 ---
 
