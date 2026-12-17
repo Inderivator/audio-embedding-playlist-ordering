@@ -38,7 +38,18 @@ import numpy as np
 from scipy.stats import rankdata
 from IPython.display import display
 
-from data_prep import find_track
+# Import de `find_track` :
+#   - mode package   : `from playlist_similarity import benchmark_metrics`
+#                      -> import relatif (data_prep n'est pas sur sys.path,
+#                         seul `src` l'est).
+#   - mode flat/noto : le dossier `src/playlist_similarity` est sur sys.path
+#                      -> import a plat (`from data_prep import find_track`).
+# Le try/except ImportError cible uniquement l'absence de l'un ou l'autre
+# nom, pas une erreur de data_prep lui-meme (pas de `except Exception`).
+try:
+    from .data_prep import find_track
+except ImportError:  # pragma: no cover - chemin flat (usage notebook/ad hoc)
+    from data_prep import find_track
 
 
 # %% Cellule 2 - Parsing tolerant + tri naturel
