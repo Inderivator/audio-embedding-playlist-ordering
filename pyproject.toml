@@ -1,2 +1,5 @@
-cd <racine du dépôt>
-pip install -e .
+# Regarde l'historique du fichier pour repérer le dernier commit sain
+git log --oneline -- pyproject.toml
+
+# Restaure la version d'avant le commit 1cf90e6
+git checkout 1cf90e6~1 -- pyproject.toml
