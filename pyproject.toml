@@ -13,10 +13,24 @@ authors = [
 ]
 license = { text = "All rights reserved" }
 dependencies = [
-    "numpy",
+    # Kept at 1.x on purpose: the benchmark environment (embeddings, metrics, cached
+    # artifacts) was validated against numpy 1.x. This bound originally existed only
+    # for pychorus (now confined to the `experiments` extra, and unmaintained).
+    # Lifting it is a deliberate environment change that requires re-running the
+    # benchmark before trusting the results.
+    "numpy<2",
     "scipy",
-    "librosa",
-    "torch",
+    "librosa>=0.10.2",          # pulls soundfile transitively; nothing else needed
+    "torch>=2.2",               # first release with Python 3.12 wheels
+    # Upper bound is mandatory: transformers 4.48 introduced an attention dispatch
+    # (`AttentionInterface`) that breaks two benchmark models:
+    #   - MuQ     : reads `config._attn_implementation` on the model's custom
+    #               EasyDict config -> AttributeError
+    #               ("'EasyDict' object has no attribute '_attn_implementation'")
+    #   - MusicFM : the dispatch leaves `hidden_states` unpopulated -> the cloned
+    #               model's forward() raises KeyError('hidden_states')
+    # 4.44 -> 4.47 work for clap / larger_clap_music / mert_95m / mert_330m /
+    # muq_large / musicfm. If a model ever requires >= 4.48, isolate it in its own venv.
     "transformers>=4.44,<4.48",
     "huggingface-hub",
     "plotly",
@@ -25,8 +39,23 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-musicfm = ["torchaudio", "einops"]
+# MuQ (`muq_large`): `muq` is intentionally not a plain dependency of the benchmark,
+# because it can pull its own transformers/torch constraints and conflict with the
+# `transformers<4.48` pin above. Install it by hand: `pip install muq`.
+# Note: the package ships `MuQ` but not `MuQProcessor`, so
+# `model_zoo._load_muq_processor()` returns None and the embedding path performs the
+# zero-mean / unit-variance normalization manually (equivalent to
+# Wav2Vec2FeatureExtractor(do_normalize=True)).
 muq = ["muq", "easydict"]
 
-[tool.setuptools.packages.find]
-where = ["src"]
+# MusicFM (`musicfm`): not pip-installable. The upstream repository has neither
+# setup.py nor pyproject.toml, so `pip install git+...` fails.
+# `model_zoo._import_musicfm()` clones it into third_party/musicfm and adds that
+# directory to sys.path. To do it by hand:
+#   git clone https://github.com/minzwon/musicfm.git third_party/musicfm
+# torchaudio must match the installed torch version.
+musicfm = ["torchaudio", "einops"]
+
+# One-off diagnostic scripts under experiments/ (e.g. diagnose_larger_clap.py).
+# Not needed for the benchmark, and not maintained.
+experiments = ["pychorus==0.1"]
