@@ -1,2 +1,20 @@
-git rm requirements.txt
-git commit -m "chore: drop requirements.txt in favor of pyproject extras"
+# Runtime dependencies for the playlist-similarity benchmark.
+# Install with: pip install -r requirements.txt
+#
+# The package itself is installable via `pip install -e .` (see pyproject.toml);
+# this file lists the pinned runtime deps used by the notebooks and pipeline.
+
+numpy<2
+soundfile>=0.12.1
+librosa>=0.10.2
+torch>=2.2
+transformers>=4.44,<4.48    # 4.48 breaks MuQ (EasyDict attention) and MusicFM (hidden_states)
+
+# Chorus detection — experiment only, not needed by the benchmark.
+# Requires numpy<2.
+pychorus==0.1
+
+# MuQ and MusicFM are not installable via pip:
+#   MuQ     : pip install muq
+#   MusicFM : git clone https://github.com/minzwon/musicfm.git third_party/musicfm
+# torchaudio must match the installed torch version.
