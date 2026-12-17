@@ -32,25 +32,57 @@
 #   9. Application du post-processing aux vues interactives (cellules 7/7-B
 #      via `SIM_POSTPROC`).
 #
-# RAPPEL : les modules .py (`model_zoo`, `data_prep`, `benchmark_metrics`,
-# `clap_diagnostics`, `graph_postprocess`) s'executent a l'import. Si un
-# modele est signale "inconnu" alors qu'il est dans `MODELS_TO_TEST`,
-# redemarrer le kernel.
+# RAPPEL : les modules du package `playlist_similarity` (model_zoo, data_prep,
+# benchmark_metrics, clap_diagnostics, graph_postprocess) s'executent a
+# l'import. Si un modele est signale "inconnu" alors qu'il est dans
+# `MODELS_TO_TEST`, redemarrer le kernel.
 
 # %% Cellule 1 - Bootstrap des imports
-# Permet d'importer data_prep/model_zoo/benchmark_metrics/clap_diagnostics
-# que le script soit lance depuis la racine du projet ou depuis notebooks/.
+# Localise le package `playlist_similarity` (desormais dans `src/` apres la
+# restructuration) et ajoute son PARENT au `sys.path` pour que les cellules
+# suivantes puissent faire `from playlist_similarity.<module> import ...`.
+#
+# Robuste au mode d'execution :
+#   - script lance depuis la racine, depuis `notebooks/`, ou ailleurs (via
+#     `__file__`) ;
+#   - notebook execute en interactif (fallback sur `Path.cwd()`).
 import sys
 from pathlib import Path
 
 try:
     _HERE = Path(__file__).resolve().parent
 except NameError:
-    _HERE = Path.cwd()
+    _HERE = Path.cwd().resolve()
 
-for _p in (_HERE / "notebooks", _HERE, Path.cwd() / "notebooks", Path.cwd()):
-    if (_p / "data_prep.py").exists() and str(_p) not in sys.path:
-        sys.path.insert(0, str(_p))
+
+def _find_pkg_parent(start: Path):
+    """Walk up from `start` and return the directory that makes
+    `playlist_similarity` importable (its parent dir). Looks for either
+    `<dir>/playlist_similarity/model_zoo.py` or
+    `<dir>/src/playlist_similarity/model_zoo.py`.
+
+    Works whether `playlist_similarity` is a regular package (with
+    `__init__.py`) or a namespace package."""
+    for _c in (start, *start.parents):
+        if (_c / "playlist_similarity" / "model_zoo.py").exists():
+            return _c
+        if (_c / "src" / "playlist_similarity" / "model_zoo.py").exists():
+            return _c / "src"
+    return None
+
+
+_pkg_parent = _find_pkg_parent(_HERE) or _find_pkg_parent(Path.cwd())
+if _pkg_parent is None:
+    raise RuntimeError(
+        "Impossible de localiser le package `playlist_similarity` "
+        "(recherche de `playlist_similarity/model_zoo.py` ou "
+        "`src/playlist_similarity/model_zoo.py` en remontant depuis "
+        f"{_HERE} et {Path.cwd()})."
+    )
+if str(_pkg_parent) not in sys.path:
+    sys.path.insert(0, str(_pkg_parent))
+print(f"package `playlist_similarity` -> parent ajoute au sys.path : "
+      f"{_pkg_parent}")
 
 
 # %% Cellule 2 - Configuration
@@ -1192,5 +1224,3 @@ else:
     for _name, _res in sweep_results.items():
         plot_sweep_layers(_res, _name)
 # %%
-
-
