@@ -1,129 +1,26 @@
 # %% [markdown]
 # # Model zoo
 #
-# Registre de modeles d'embedding audio + chargement **paresseux** + **cache
-# disque** des embeddings. C'est la seule dependance "modele" du benchmark.
+# Registry of audio embedding models with lazy loading and disk caching.
 #
-# Contrat utilise par `Benchmark_Modeles.py` :
+# Public API:
+#   - `get_embeddings(model_name, wav_dir, playlist_tag, force=False)`
+#   - `get_embeddings_with_chunks(model_name, wav_dir, playlist_tag, force=False)`
+#   - `get_embeddings_all_layers(model_name, wav_dir, playlist_tag, force=False, layers=None)`
 #
-#     from model_zoo import get_embeddings
-#     embs, names = get_embeddings(model_name, wav_dir, playlist_tag, force=False)
+# Supported models: see `MODELS`.
+# Cache layout: `data/embeddings/<model>/<playlist_tag>/<embed_cfg>/[<model_kwargs>/]`.
 #
-# Contrat pour le sweep de layer (mert_*, musicfm) :
-#
-#     from model_zoo import get_embeddings_all_layers
-#     embs_by_layer, names, layers = get_embeddings_all_layers(
-#         model_name, wav_dir, playlist_tag, force=False, layers=None)
-#
-# Contrat pour Axis 1 (chunks par morceau) :
-#
-#     from model_zoo import get_embeddings_with_chunks
-#     chunks, embeddings, names = get_embeddings_with_chunks(
-#         model_name, wav_dir, playlist_tag, force=False)
-#
-# Un module .py s'execute a l'import : inutile de lancer ses cellules a la
-# main, `from model_zoo import ...` suffit. Le registre `MODELS` est fige des
-# l'import ; si `get_embeddings` leve "Modele inconnu" alors que le nom est
-# ci-dessous, c'est qu'un VIEUX module est encore en cache dans le kernel
-# Jupyter -> redemarrer le kernel.
-#
-# Le telechargement des poids HuggingFace se fait automatiquement au premier
-# `from_pretrained` et est mis en cache dans ~/.cache/huggingface par la lib.
-# Un seul telechargement par modele, donc : rien a ecrire pour ca.
-#
-# Modeles supportes (voir `MODELS` ci-dessous) :
-#   - clap              : laion/clap-htsat-unfused           (512d, 48k, 10s)
-#   - larger_clap_music : laion/larger_clap_music            (512d, 48k, 10s)
-#   - mert_95m          : m-a-p/MERT-v1-95M                  (768d, 24k, 10s)
-#   - mert_330m         : m-a-p/MERT-v1-330M                 (1024d, 24k, 10s)
-#   - muq_large         : OpenMuQ/MuQ-large-msd-iter         (1024d, 24k, 30s)
-#   - musicfm           : minzwon/MusicFM  (paquet `musicfm`) (1024d, 24k, 30s)
-#
-# Diagnostic de pooling CLAP (`model_kwargs["clap_pool"]`) :
-#   Certains checkpoints CLAP (`larger_clap_music`) produisent un
-#   `pooler_output` qui s'effondre (sims cosinus >= 0.99) alors que leurs
-#   hidden states restent discriminants. `_embed_clap` accepte donc une
-#   option `clap_pool` lue sur `MODELS[name]["model_kwargs"]` (et NON sur
-#   `embed_cfg`, pour ne pas invalider les autres caches) :
-#     "pooler"      (defaut) -> `pooler_output` projete (comportement
-#                              historique).
-#     "mean_hidden"          -> moyenne temporelle des hidden states du
-#                              dernier layer, puis `audio_projection`.
-#   Une valeur non vide de `model_kwargs` ajoute un sous-dossier de cache
-#   dedie (`_model_kwargs_slug`) ; les autres modeles restent inchanges.
-#   L'option ne modifie PAS les poids charges : seul le pooling change.
-#
-# Sweep de layer (mert_95m / mert_330m / musicfm) :
-#   Un appel a `get_embeddings_all_layers` fait UN SEUL forward par morceau
-#   et en extrait TOUTES les couches d'un coup (les transformers calculent
-#   tous les hidden states dans la meme passe). Les embeddings par couche
-#   sont mis en cache dans un fichier `.npz` commun, INDEPENDANT du `layer`
-#   present dans `embed_cfg` : changer `layer` apres un sweep ne force donc
-#   AUCUN recalcul. C'est ce qui rend le sweep de layer quasi gratuit sur
-#   MERT (`output_hidden_states=True` standard HF).
-#   MusicFM : la fast-path ne fonctionne que si le clone installe propage
-#   correctement `output_hidden_states` a `get_latent` ; sinon on retombe
-#   sur un fallback per-layer (1 forward par layer demande). Passer
-#   `layers=[3, 6, 9, 12]` pour borner le cout.
-#
-# Chunks par morceau (Axis 1 - `get_embeddings_with_chunks`) :
-#   Un cache SEPARE du cache des moyennes stocke pour chaque morceau la
-#   liste des embeddings par chunk (L2-normalises par ligne) ainsi que
-#   l'embedding moyen (= `get_embeddings`, pour coherence). Sert aux
-#   variantes `SIM_VARIANT` `chunks_*` de `benchmark_metrics`.
-#   Ce cache a sa propre version (`CHUNKS_VERSION`) et son propre
-#   sous-dossier (`chunks/`) : charger les chunks N'INVALIDE PAS le cache
-#   des moyennes, et vice-versa.
-#
-# IMPORTANT - version de `transformers` :
-#   `transformers >= 4.48` introduit un dispatch d'attention obligatoire
-#   (`AttentionInterface`) qui casse MuQ et MusicFM :
-#     - MuQ     : lit `config._attn_implementation` sur le config `EasyDict`
-#                 du code custom -> AttributeError
-#                 ("'EasyDict' object has no attribute '_attn_implementation'").
-#                 `_patch_easydict_attn()` fournit un fallback 'eager', mais le
-#                 plus propre est de rester en `transformers < 4.48`.
-#     - MusicFM : le dispatch laisse `hidden_states` non peuple -> le `forward`
-#                 du clone leve KeyError('hidden_states').
-#   -> `requirements.txt` pin `transformers>=4.44,<4.48`.
-#
-# MuQ : `AutoModel.from_pretrained(...)` NE PEUT PAS fonctionner, le
-# `config.json` du repo HF n'a ni `model_type` ni `auto_map`. Seul chemin :
-#     pip install muq
-# Le paquet publie actuellement `MuQ` mais **pas** `MuQProcessor` : le code
-# retombe alors sur une normalisation manuelle zero-mean/unit-variance, ce qui
-# est l'equivalent de `Wav2Vec2FeatureExtractor(do_normalize=True)`.
-#
-# MusicFM n'est PAS pip-installable (pas de setup.py/pyproject.toml dans le
-# depot). `_import_musicfm` tente un CLONE AUTOMATIQUE dans third_party/musicfm
-# puis ajoute le dossier au sys.path. Pour le faire a la main :
-#     git clone https://github.com/minzwon/musicfm.git third_party/musicfm
-#     pip install einops                                   # dependance Python
-#     # torchaudio doit correspondre a ta version de torch
-#
-# Cache disque des embeddings (mono-layer, comportement historique) :
-#     data/embeddings/<model>/<playlist_tag>/<embed_cfg>/[<model_kwargs>/]embeddings.npy
-#     data/embeddings/<model>/<playlist_tag>/<embed_cfg>/[<model_kwargs>/]names.npy
-#     data/embeddings/<model>/<playlist_tag>/<embed_cfg>/[<model_kwargs>/]meta.json
-#
-# Cache disque multi-layer (sweep de couches) :
-#     data/embeddings/<model>/<playlist_tag>/<embed_cfg SANS layer>/[<model_kwargs>/]embeddings_all_layers.npz
-#     data/embeddings/<model>/<playlist_tag>/<embed_cfg SANS layer>/[<model_kwargs>/]meta_all_layers.json
-#
-# Cache disque des chunks (Axis 1) :
-#     data/embeddings/<model>/<playlist_tag>/<embed_cfg>/[<model_kwargs>/]chunks/chunks.npy
-#     data/embeddings/<model>/<playlist_tag>/<embed_cfg>/[<model_kwargs>/]chunks/chunk_offsets.npy
-#     data/embeddings/<model>/<playlist_tag>/<embed_cfg>/[<model_kwargs>/]chunks/names.npy
-#     data/embeddings/<model>/<playlist_tag>/<embed_cfg>/[<model_kwargs>/]chunks/embeddings.npy
-#     data/embeddings/<model>/<playlist_tag>/<embed_cfg>/[<model_kwargs>/]chunks/meta.json
-#
-# `embed_cfg` encode UNIQUEMENT ce qui change les embeddings (sr, chunk_sec,
-# pooling, layer). Changer k/w/seuil de metrique ne touche donc pas ce cache.
-# `EMBED_VERSION` sert a invalider le cache quand la LOGIQUE d'embedding
-# change sans que `embed_cfg` ni `model_kwargs` ne changent.
-# `CHUNKS_VERSION` joue le meme role pour le cache des chunks.
+# Platform notes:
+#   - `transformers` must stay pinned `< 4.48`: newer versions break MuQ and
+#     MusicFM (the AttentionInterface dispatch reads `_attn_implementation` on
+#     `EasyDict` configs and leaves `hidden_states` unpopulated).
+#   - MuQ loads only via the `muq` pip package (its HF `config.json` has no
+#     `model_type` nor `auto_map`).
+#   - MusicFM is not pip-installable: a local clone under `third_party/musicfm`
+#     is required and auto-created on first use.
 
-# %% Cellule 1 - Imports
+# %% Cell 1 - Imports
 from __future__ import annotations
 
 import gc
@@ -139,29 +36,15 @@ import numpy as np
 import torch
 
 EMBED_ROOT = Path("data/embeddings")
-EMBED_VERSION = 2  # incrementer pour invalider le cache apres changement de logique
-CHUNKS_VERSION = 1  # idem, pour le cache chunks (Axis 1)
+EMBED_VERSION = 2  # bump to invalidate the cache after a logic change
+CHUNKS_VERSION = 1
 
 
-# %% Cellule 2 - Registre des modeles
-# Ajouter ici toute nouvelle variante. `embed_cfg` sert de cle de cache :
-# deux modeles ne partagent jamais leur cache, et un changement de `embed_cfg`
-# (ou de `model_id`) invalide automatiquement l'ancien.
-#
-# `model_kwargs` (optionnel, defaut {}) : options d'INFERENCE qui ne changent
-# pas `embed_cfg` mais changent l'embedding produit (ex. le pooling CLAP). Une
-# valeur non vide ajoute un sous-dossier de cache dedie (`_model_kwargs_slug`)
-# sans invalider les autres modeles.
-#
-# Notes :
-# - `sr` : taux d'echantillonnage attendu par le modele (librosa resample a la volee
-#   depuis le WAV 48k mono produit par data_prep).
-# - `chunk_sec` : fenetre de decoupage en secondes. 30s est FIXE pour MuQ et
-#   MusicFM (entrainnement a 30s) ; 10s est la fenetre native de CLAP/MERT.
-# - `layer` : couche cachee a utiliser (-1 = derniere, MuQ/MusicFM = ~10).
-#   Ce champ est IGNORE par `get_embeddings_all_layers` (celle-ci calcule
-#   toutes les layers disponibles) : le cache multi-layer ne depend pas de
-#   `layer`, donc un sweep n'est jamais invalide par un changement de `layer`.
+# %% Cell 2 - Model registry
+# `embed_cfg` captures only parameters that change the produced embeddings,
+# so changing metrics never invalidates the cache. Optional `model_kwargs`
+# holds inference options that change embeddings without changing `embed_cfg`;
+# they add a dedicated cache suffix.
 MODELS = {
     "clap": {
         "model_id": "laion/clap-htsat-unfused",
@@ -200,7 +83,7 @@ def available_models():
     return list(MODELS)
 
 
-# %% Cellule 3 - Chargement paresseux (un seul forward de from_pretrained)
+# %% Cell 3 - Lazy model loading (one `from_pretrained` forward per model)
 _LOADED = {}
 
 
@@ -217,12 +100,8 @@ def _load_clap(model_id):
 
 
 def _load_hf_auto(model_id):
-    """Chargement generique transformers (MERT) via `AutoModel`.
-
-    Convient a tout modele qui expose `hidden_states` (ou `last_hidden_state`)
-    et un `Wav2Vec2FeatureExtractor` (ou equivalent).
-    `trust_remote_code=True` est requis pour les modeles custom du Hub.
-    """
+    """Generic transformers loader (MERT) via `AutoModel` and
+    `Wav2Vec2FeatureExtractor`."""
     from transformers import AutoModel, Wav2Vec2FeatureExtractor
 
     model = (
@@ -237,16 +116,12 @@ def _load_hf_auto(model_id):
 
 
 def _load_via_auto_map(model_id):
-    """Charge un modele custom en lisant directement son `auto_map`.
+    """Load a custom model by reading its `auto_map` directly.
 
-    `AutoModel.from_pretrained` echoue parfois ("Unrecognized model ... Should
-    have a `model_type` key") quand le `config.json` expose la classe modele
-    sous une cle differente de `AutoModel` (ex. `AutoModelForAudioXVector`).
-    On inspecte alors toutes les cles `AutoModel*` et on instancie la premiere
-    qui fonctionne.
-
-    Note : ne peut PAS aider MuQ, dont le `config.json` n'a ni `model_type` ni
-    `auto_map` (seul le paquet pip `muq` charge ce modele).
+    Used when `AutoModel.from_pretrained` fails because the HF `config.json`
+    exposes the model class under a key other than `AutoModel` (e.g.,
+    `AutoModelForAudioXVector`). Does NOT help for MuQ (its config has neither
+    `model_type` nor `auto_map`).
     """
     from transformers import AutoConfig
     from transformers.dynamic_module_utils import get_class_from_dynamic_module
@@ -262,32 +137,20 @@ def _load_via_auto_map(model_id):
         try:
             cls = get_class_from_dynamic_module(auto_map[key], model_id)
             return cls.from_pretrained(model_id)
-        except Exception as e:  # on tente la cle suivante
+        except Exception as e:
             errors.append(f"{key}: {e!r}")
     detail = "\n".join(errors) if errors else f"auto_map = {list(auto_map)}"
     raise RuntimeError(
-        f"Aucune classe modele exploitable via auto_map pour {model_id}:\n{detail}"
+        f"No usable model class via auto_map for {model_id}:\n{detail}"
     )
 
 
 def _patch_easydict_attn():
-    """Rend `_attn_implementation` disponible sur les configs `EasyDict`.
+    """Provide `_attn_implementation` on `EasyDict` configs (transformers >= 4.48).
 
-    Depuis transformers 4.48, le dispatch d'attention (`AttentionInterface`)
-    lit `config._attn_implementation` sur N'IMPORTE quel objet config, y
-    compris les `EasyDict` utilises par le code custom de MuQ. Cet attribut
-    n'existe pas -> AttributeError qui casse le forward de MuQ.
-
-    On renvoie '"eager"' (equivalent du mode d'attention par defaut) quand
-    l'attribut est absent, et on laisse le reste du comportement d'EasyDict
-    intact. Idempotent : sur transformers < 4.48, ce patch ne sert a rien
-    mais ne gene pas (l'attribut n'est simplement jamais lu).
-
-    ATTENTION : certaines versions d'`easydict` n'exposent PAS `__getattr__`
-    en tant qu'attribut de classe (l'acces direct leve AttributeError). On
-    passe donc par `getattr(..., None)` et on fournit un fallback coherent
-    (lookup dans le dict, sinon AttributeError) quand la methode d'origine
-    est absente.
+    The `AttentionInterface` dispatch reads `config._attn_implementation` on
+    any config, including the `EasyDict` used by MuQ's custom code. Returns
+    'eager' as a fallback. Idempotent.
     """
     try:
         from easydict import EasyDict
@@ -297,7 +160,7 @@ def _patch_easydict_attn():
     if getattr(EasyDict, "_playlist_attn_patched", False):
         return
 
-    # Ne leve JAMAIS AttributeError : renvoie None si `__getattr__` n'existe pas.
+    # Some `easydict` versions do not expose `__getattr__` as a class attribute.
     orig_getattr = getattr(EasyDict, "__getattr__", None)
 
     def _getattr(self, name):
@@ -320,13 +183,11 @@ def _patch_easydict_attn():
 
 
 def _load_muq(model_id):
-    """Charge MuQ via le paquet pip `muq` (seul chemin possible).
+    """Load MuQ through the `muq` pip package (only viable path).
 
-    Le `config.json` de OpenMuQ/MuQ-large-msd-iter n'a ni `model_type` ni
-    `auto_map`, donc `AutoModel` / `AutoConfig` / `_load_via_auto_map`
-    echouent tous avec :
-        "Unrecognized model ... Should have a `model_type` key"
-    On ne les tente donc meme pas (ca evite des messages d'erreur trompeurs).
+    The OpenMuQ/MuQ-large-msd-iter `config.json` has neither `model_type` nor
+    `auto_map`, so `AutoModel`/`AutoConfig`/`_load_via_auto_map` all fail
+    with "Unrecognized model ... Should have a `model_type` key".
     """
     _patch_easydict_attn()
     errors = []
@@ -335,28 +196,28 @@ def _load_muq(model_id):
         from muq import MuQ
         model = MuQ.from_pretrained(model_id).to(_device()).eval()
         processor = _load_muq_processor(model_id)
-        print("  [muq] charge via le paquet pip")
+        print("  [muq] loaded via the pip package")
         return {"model": model, "processor": processor}
     except Exception as e:
         errors.append(f"pip muq: {e!r}")
 
     detail = "\n".join(f"  - {e}" for e in errors)
     raise RuntimeError(
-        f"Impossible de charger MuQ ({model_id}). Tentatives :\n{detail}\n"
-        "Verifie :\n"
+        f"Could not load MuQ ({model_id}). Attempts:\n{detail}\n"
+        "Check:\n"
         "  python -c \"from muq import MuQ; print(MuQ)\"\n"
-        "  pip install -U muq  (necessite reseau)\n"
+        "  pip install -U muq  (requires network)\n"
     )
 
 
 def _load_muq_processor(model_id):
-    """Renvoie un processor (ou None). Aucune dependance obligatoire : si
-    tout echoue, `_embed_muq` fait la normalisation zero-mean/unit-variance
-    manuellement, ce qui est suffisant pour MuQ (wav2vec2-like).
+    """Return a processor, or None if none is available.
 
-    En pratique le paquet `muq` publie `MuQ` mais pas `MuQProcessor`, et le
-    repo HF n'expose aucun `preprocessor_config.json` exploitable : on
-    retourne donc souvent `None` (comportement attendu, pas une erreur).
+    No mandatory dependency: if all attempts fail, `_embed_muq` falls back to
+    manual zero-mean/unit-variance normalization (sufficient for MuQ, a
+    wav2vec2-like model). In practice the `muq` package publishes `MuQ` but
+    not `MuQProcessor`, and the HF repo has no usable
+    `preprocessor_config.json`, so this often returns None.
     """
     try:
         from muq import MuQProcessor
@@ -378,22 +239,18 @@ def _load_muq_processor(model_id):
     except Exception:
         pass
 
-    print("  [muq] aucun processor utilisable -> normalisation manuelle.")
+    print("  [muq] no usable processor -> manual normalization.")
     return None
 
 
 def _musicfm_candidates():
-    """Dossiers ou chercher un clone local du depot `musicfm`.
-
-    On teste `third_party/musicfm` puis `musicfm/`, en partant du CWD et du
-    dossier de ce fichier (script lance depuis la racine ou depuis notebooks/).
-    """
+    """Directories where a local `musicfm` clone might live."""
     roots = [Path.cwd()]
     try:
         here = Path(__file__).resolve().parent
         roots.extend([here, here.parent])
     except NameError:
-        pass  # pas de __file__ dans un vrai notebook / interpreteur
+        pass
 
     out, seen = [], set()
     for root in roots:
@@ -406,13 +263,12 @@ def _musicfm_candidates():
 
 
 def _clone_musicfm():
-    """Clone automatiquement https://github.com/minzwon/musicfm.
+    """Clone https://github.com/minzwon/musicfm into `third_party/musicfm`.
 
-    Le depot n'a ni setup.py ni pyproject.toml : `pip install git+...` ne peut
-    pas fonctionner. On clone donc dans `third_party/musicfm` (a la racine du
-    projet) puis on installe la dependance Python `einops` (sans risque pour
-    l'environnement). `torchaudio`, s'il manque, doit etre installe a la main
-    pour CORRESPONDRE a la version de torch : on ne le force pas ici.
+    The repo has neither `setup.py` nor `pyproject.toml`: `pip install git+...`
+    cannot work. We clone locally and install the pure-Python `einops`
+    dependency. `torchaudio` must be installed manually to match the installed
+    `torch` version.
     """
     import subprocess
 
@@ -426,7 +282,7 @@ def _clone_musicfm():
         return target
 
     target.parent.mkdir(parents=True, exist_ok=True)
-    print(f"MusicFM introuvable : clone automatique dans {target} ...")
+    print(f"MusicFM not found: auto-cloning into {target} ...")
     try:
         subprocess.run(
             ["git", "clone", "--depth", "1",
@@ -435,11 +291,10 @@ def _clone_musicfm():
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
         )
-    except Exception as e:  # git absent, pas de reseau, etc.
-        print(f"  -> echec du clone automatique : {e}")
+    except Exception as e:
+        print(f"  -> auto-clone failed: {e}")
         return None
 
-    # `einops` est une pure dependance Python, sans impact sur torch/numpy.
     try:
         subprocess.run(
             [sys.executable, "-m", "pip", "install", "einops"],
@@ -447,20 +302,19 @@ def _clone_musicfm():
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
         )
-        print("  -> dependance 'einops' installee.")
+        print("  -> 'einops' dependency installed.")
     except Exception as e:
-        print(f"  -> installation de 'einops' impossible ({e}) ; "
-              "installe-la a la main si l'import MusicFM echoue.")
+        print(f"  -> 'einops' install failed ({e}); "
+              "install it manually if the import fails.")
     return target
 
 
 def _import_musicfm():
-    """Importe MusicFM25Hz quelque soit la structure du clone local.
+    """Import `MusicFM25Hz` from a local clone of `minzwon/musicfm`.
 
-    Le repo minzwon/musicfm a deux arborescences selon le commit :
-    - ancienne : musicfm/model/musicfm_25hz.py   (sous-paquet 'musicfm')
-    - actuelle : model/musicfm_25hz.py           (flat, sanity check = ton clone)
-    On essaie les combinaisons (sys.path, nom de module) dans l'ordre.
+    The repo has two layouts depending on the commit:
+    - old  : `musicfm/model/musicfm_25hz.py` (sub-package `musicfm`)
+    - flat : `model/musicfm_25hz.py`         (current layout)
     """
     candidates = list(_musicfm_candidates())
     if not candidates:
@@ -468,17 +322,17 @@ def _import_musicfm():
         if cloned is not None:
             candidates = [cloned]
 
-    combos = [(None, "musicfm.model.musicfm_25hz")]  # déjà installé (pip)
+    combos = [(None, "musicfm.model.musicfm_25hz")]
     for repo in candidates:
         combos += [
-            (str(repo),         "model.musicfm_25hz"),        # flat
-            (str(repo),         "musicfm.model.musicfm_25hz"),# flat mais nommé musicfm
-            (str(repo.parent),  "musicfm.model.musicfm_25hz"),# ancienne structure
+            (str(repo),        "model.musicfm_25hz"),
+            (str(repo),        "musicfm.model.musicfm_25hz"),
+            (str(repo.parent), "musicfm.model.musicfm_25hz"),
         ]
 
     last_err = None
     for path, modname in combos:
-        # nettoie un import partiel précédent pour ne pas polluer les essais
+        # Clean partial imports so previous attempts do not pollute the next.
         for key in list(sys.modules):
             if key == "musicfm" or key.startswith(("musicfm.", "model.", "modules.")):
                 del sys.modules[key]
@@ -486,25 +340,25 @@ def _import_musicfm():
             sys.path.insert(0, path)
         try:
             mod = importlib.import_module(modname)
-            print(f"[musicfm] importe {modname!r} (sys.path={path!r})")
+            print(f"[musicfm] imported {modname!r} (sys.path={path!r})")
             return mod.MusicFM25Hz
         except (ImportError, ModuleNotFoundError) as e:
             last_err = e
 
     detail = "\n".join(f"  - {m} (path={p})" for p, m in combos)
     raise ImportError(
-        "MusicFM introuvable. Le repo minzwon/musicfm est en structure FLAT "
-        "(model/ et modules/ a la racine). Tentatives effectuees :\n"
+        "MusicFM not found. The minzwon/musicfm repo is FLAT (model/ and "
+        "modules/ at the root). Attempts:\n"
         f"{detail}\n"
-        f"Dernier echec : {last_err!r}\n"
-        "Verifie :\n"
+        f"Last error: {last_err!r}\n"
+        "Check:\n"
         "  dir third_party\\musicfm\\model\\musicfm_25hz.py\n"
         "  pip show torchaudio einops\n"
     ) from last_err
 
 
 def _load_musicfm(model_id):
-    """MusicFM : poids + stats depuis HF, code via le clone local `musicfm`."""
+    """Load MusicFM weights/stats from HF and code from the local clone."""
     MusicFM25Hz = _import_musicfm()
     from huggingface_hub import hf_hub_download
 
@@ -533,15 +387,15 @@ _LOADERS = {
 
 
 def load_model(name):
-    """Charge (une seule fois) et renvoie le handle du modele.
+    """Load (once) and return the model handle.
 
-    `handle["model_kwargs"]` est (re)injecte a chaque appel depuis
-    `MODELS[name]["model_kwargs"]`. Cela permet de basculer une option
-    d'inference (ex. `clap_pool`) entre deux appels sans recharger les poids.
+    `handle["model_kwargs"]` is (re)injected from `MODELS[name]["model_kwargs"]`
+    on every call, so an inference option (e.g. `clap_pool`) can be toggled
+    between calls without reloading weights.
     """
     if name not in MODELS:
         raise KeyError(
-            f"Modele inconnu : {name!r}. Disponibles : {available_models()}"
+            f"Unknown model: {name!r}. Available: {available_models()}"
         )
 
     model_kwargs = dict(MODELS[name].get("model_kwargs") or {})
@@ -550,16 +404,16 @@ def load_model(name):
         _LOADED[name]["model_kwargs"] = model_kwargs
         return _LOADED[name]
 
-    print(f"Chargement de {name} ({MODELS[name]['model_id']})...")
+    print(f"Loading {name} ({MODELS[name]['model_id']})...")
     handle = _LOADERS[name](MODELS[name]["model_id"])
     handle["model_kwargs"] = model_kwargs
     _LOADED[name] = handle
-    print(f"  -> {name} charge sur {_device()}.")
+    print(f"  -> {name} loaded on {_device()}.")
     return handle
 
 
 def unload_model(name):
-    """Libere un modele charge (RAM + VRAM) pour enchainer plusieurs modeles."""
+    """Free a loaded model (RAM and VRAM) between successive models."""
     if name in _LOADED:
         del _LOADED[name]
     gc.collect()
@@ -567,25 +421,24 @@ def unload_model(name):
         torch.cuda.empty_cache()
 
 
-# %% Cellule 4 - Embedders specifiques
+# %% Cell 4 - Per-model embedders
 def _to_audio_vector(out):
-    """Extrait un tenseur (batch, dim) de la sortie de get_audio_features."""
+    """Extract a `(batch, dim)` tensor from `get_audio_features` output."""
     if torch.is_tensor(out):
         return out
     if getattr(out, "pooler_output", None) is not None:
         return out.pooler_output
     raise TypeError(
-        "Sortie inattendue de get_audio_features : "
-        f"{type(out)} (aucun pooler_output exploitable)."
+        "Unexpected get_audio_features output: "
+        f"{type(out)} (no usable pooler_output)."
     )
 
 
 def _iter_chunks(y, chunk_len, pad=False, min_tail=None):
-    """Découpe `y` en morceaux de `chunk_len` échantillons.
+    """Split `y` into chunks of `chunk_len` samples.
 
-    `min_tail` : si le dernier morceau fait moins que ce seuil (en échantillons),
-    il est JETÉ (pas de zero-padding pathologique qui ferait crasher les
-    convs des feature extractors wav2vec2-like).
+    `min_tail`: if the last chunk is shorter than this many samples, drop it
+    (a too-short tail would crash wav2vec2-like feature extractors).
     """
     if len(y) <= chunk_len:
         c = y
@@ -605,7 +458,7 @@ _CLAP_POOLS = ("pooler", "mean_hidden")
 
 
 def _clap_projection_in_features(model):
-    """Dim d'entrée attendue par `model.audio_projection` (None si inconnue)."""
+    """Expected input dim of `model.audio_projection` (None if unknown)."""
     proj = getattr(model, "audio_projection", None)
     if proj is None:
         return None
@@ -624,21 +477,22 @@ def _clap_projection_in_features(model):
             return hidden
     return None
 
+
 def _clap_mean_4d(t, channel_dim):
-    """Réduit (B, C, H, W) ou (B, H, W, C) à (B, C) par mean spatial."""
+    """Reduce `(B, C, H, W)` or `(B, H, W, C)` to `(B, C)` by spatial mean."""
     if t.dim() != 4:
         raise ValueError(
-            f"_clap_mean_4d attend un tenseur 4D, reçu {t.dim()}D "
+            f"_clap_mean_4d expects a 4D tensor, got {t.dim()}D "
             f"(shape={tuple(t.shape)})."
         )
     _, d1, _, d3 = t.shape
     if channel_dim is not None:
         if d1 == channel_dim and d3 != channel_dim:
-            return t.mean(dim=(2, 3))                 # (B, C, H, W)
+            return t.mean(dim=(2, 3))
         if d3 == channel_dim and d1 != channel_dim:
-            return t.mean(dim=(1, 2))                 # (B, H, W, C)
-    cand_first = t.mean(dim=(2, 3))                   # convention PyTorch
-    cand_last = t.mean(dim=(1, 2))                    # convention Swin/CL
+            return t.mean(dim=(1, 2))
+    cand_first = t.mean(dim=(2, 3))
+    cand_last = t.mean(dim=(1, 2))
     if channel_dim is not None:
         if cand_first.shape[-1] == channel_dim:
             return cand_first
@@ -648,11 +502,11 @@ def _clap_mean_4d(t, channel_dim):
 
 
 def _clap_hidden_to_2d(audio_out, channel_dim=None):
-    """Réduit la sortie de `ClapAudioModel` à (B, D) par mean-pool.
+    """Reduce `ClapAudioModel` output to `(B, D)` by mean-pool.
 
-    Priorité à `hidden_states[-1]` 4D (interne, AVANT le pooling HTSAT) :
-    c'est ce qui différencie `mean_hidden` du `pooler`. Fallback sur
-    `last_hidden_state` (déjà poolé par HTSAT → 2D pour l'unfused).
+    Prefers `hidden_states[-1]` (4D, internal, before HTSAT pooling), which is
+    what differentiates `mean_hidden` from `pooler`. Falls back to
+    `last_hidden_state` (already pooled by HTSAT -> 2D for the unfused model).
     """
     hs = getattr(audio_out, "hidden_states", None)
     lhs = getattr(audio_out, "last_hidden_state", None)
@@ -668,26 +522,24 @@ def _clap_hidden_to_2d(audio_out, channel_dim=None):
             return _clap_mean_4d(cand, channel_dim)
 
     raise RuntimeError(
-        "clap_pool='mean_hidden' : impossible de réduire la sortie de "
-        "`ClapAudioModel`. "
+        "clap_pool='mean_hidden': cannot reduce `ClapAudioModel` output. "
         f"last_hidden_state={getattr(lhs, 'shape', None)}, "
         f"hidden_states[-1]={hs[-1].shape if hs else None}"
     )
 
 
 def _clap_pool_mean_hidden(model, inputs):
-    """Alternative au `pooler_output` pour CLAP (moyenne des hidden states).
+    """Alternative to `pooler_output` for CLAP (mean of hidden states).
 
-    Pour HTSAT, `hidden_states[-1]` est 4D : on moyenne sur les dims
-    spatiales en gardant le canal, puis on projette via `audio_projection`.
-    Si le canal obtenu ne matche pas l'entrée attendue, on lève une erreur
-    explicite (au lieu d'un crash de `Linear`).
+    For HTSAT, `hidden_states[-1]` is 4D: mean over spatial dims while keeping
+    the channel, then project via `audio_projection`. Raises if the resulting
+    channel does not match the expected input.
     """
     audio_model = getattr(model, "audio_model", None)
     if audio_model is None:
         raise RuntimeError(
-            "clap_pool='mean_hidden' : `model.audio_model` introuvable "
-            f"sur {type(model).__name__}."
+            "clap_pool='mean_hidden': `model.audio_model` not found on "
+            f"{type(model).__name__}."
         )
     audio_out = audio_model(**inputs, output_hidden_states=True)
     channel_dim = _clap_projection_in_features(model)
@@ -697,22 +549,20 @@ def _clap_pool_mean_hidden(model, inputs):
     if proj is not None:
         if channel_dim is not None and pooled.shape[-1] != channel_dim:
             raise RuntimeError(
-                "clap_pool='mean_hidden' : pooled de dim "
-                f"{pooled.shape[-1]} incompatible avec `audio_projection` "
-                f"(in_features={channel_dim}). Le hidden state choisi "
-                "n'alimente pas la même tête que le pooler."
+                "clap_pool='mean_hidden': pooled dim "
+                f"{pooled.shape[-1]} incompatible with `audio_projection` "
+                f"(in_features={channel_dim}). The chosen hidden state does "
+                "not feed the same head as the pooler."
             )
         pooled = proj(pooled)
     return pooled
 
-def _embed_clap_chunks(handle, path, cfg):
-    """Variante par-chunk de `_embed_clap` : renvoie la LISTE des vecteurs
-    de chunk (chacun (dim,)), NON L2-normalises (sortie brute du pooler ou
-    de `mean_hidden`, exactement ce que `_embed_clap` moyenne ensuite).
 
-    Utilise pour Axis 1 (`get_embeddings_with_chunks`) : permettre des
-    similarites fine-grained (MaxSim, top-k mean sur la matrice inter-chunks)
-    plutot que la moyenne des 10-s.
+def _embed_clap_chunks(handle, path, cfg):
+    """Return per-chunk vectors (list of `(dim,)` arrays) from one track.
+
+    Each chunk is returned NON-L2-normalized (raw pooling output), matching
+    what `_embed_clap` averages over.
     """
     sr = int(cfg["sr"])
     chunk_len = int(cfg["chunk_sec"] * sr)
@@ -725,8 +575,8 @@ def _embed_clap_chunks(handle, path, cfg):
     ).lower()
     if pool_mode not in _CLAP_POOLS:
         raise ValueError(
-            f"clap_pool inconnu : {pool_mode!r} "
-            f"(attendu : {' / '.join(_CLAP_POOLS)})."
+            f"Unknown clap_pool: {pool_mode!r} "
+            f"(expected: {' / '.join(_CLAP_POOLS)})."
         )
 
     chunks = []
@@ -743,20 +593,16 @@ def _embed_clap_chunks(handle, path, cfg):
 
 
 def _embed_clap(handle, path, cfg):
-    """Moyenne des embeddings par chunk (comportement historique).
-
-    Delegue a `_embed_clap_chunks` pour partager strictement la meme boucle
-    de forward (le resultat est bit-identique a l'ancienne implementation).
-    """
+    """Mean of per-chunk embeddings (historical behavior)."""
     chunks = _embed_clap_chunks(handle, path, cfg)
     return np.mean(chunks, axis=0)
 
 
 def _model_input_arg(model):
-    """Detecte le nom du parametre "audio" de `model.forward`.
+    """Detect the name of the audio parameter of `model.forward`.
 
-    `Wav2Vec2FeatureExtractor` renvoie `input_values`, mais certains modeles
-    custom attendent `x` (ex. MuQ). On renvoie None si indeterminable.
+    `Wav2Vec2FeatureExtractor` returns `input_values`, but some custom models
+    expect `x` (e.g. MuQ). Returns None if undetermined.
     """
     try:
         sig = inspect.signature(model.forward)
@@ -780,10 +626,6 @@ def _embed_hidden_states(handle, path, cfg, pad, min_tail=None):
 
     processor, model = handle["processor"], handle["model"]
     device = _device()
-
-    # Le processor peut produire `input_values` alors que `model.forward`
-    # attend un autre nom (ex. MuQ attend `x`). On detecte le bon nom une
-    # seule fois et on renomme a la volee si besoin.
     input_arg = _model_input_arg(model)
 
     embs = []
@@ -799,13 +641,13 @@ def _embed_hidden_states(handle, path, cfg, pad, min_tail=None):
             except (TypeError, ValueError, AttributeError, KeyError):
                 out = model(**inputs)
 
-        vec = _select_hidden(out, layer)          # (1, T, D)
+        vec = _select_hidden(out, layer)
         embs.append(vec.mean(dim=1).cpu().numpy()[0])
     return np.mean(embs, axis=0)
 
 
 def _select_hidden(out, layer):
-    """Ramene une sortie de modele a un tenseur (1, T, D)."""
+    """Reduce a model output to a `(1, T, D)` tensor."""
     if torch.is_tensor(out):
         return out
     hs = getattr(out, "hidden_states", None)
@@ -815,7 +657,7 @@ def _select_hidden(out, layer):
     lhs = getattr(out, "last_hidden_state", None)
     if lhs is not None:
         if layer not in (-1, None):
-            print(f"  [warn] hidden_states indisponible ; layer {layer} ignore.")
+            print(f"  [warn] hidden_states unavailable; layer {layer} ignored.")
         return lhs
     if isinstance(out, dict):
         for k in ("hidden_states", "last_hidden_state", "x"):
@@ -828,14 +670,15 @@ def _select_hidden(out, layer):
         idx = layer if 0 <= layer < len(out) else len(out) - 1
         return _select_hidden(out[idx], layer)
     raise TypeError(
-        f"Sortie de modele {type(out)} sans `hidden_states` ni "
-        "`last_hidden_state` : embedding impossible."
+        f"Model output {type(out)} has neither `hidden_states` nor "
+        "`last_hidden_state`: embedding impossible."
     )
 
 
 def _embed_mert(handle, path, cfg):
-    # 1 s = 24 000 samples >> tout kernel de la feature extractor wav2vec2
-    return _embed_hidden_states(handle, path, cfg, pad=True, min_tail=int(cfg["sr"] * 1.0))
+    # 1 s = 24 000 samples, larger than any wav2vec2 feature-extractor kernel.
+    return _embed_hidden_states(handle, path, cfg, pad=True,
+                                min_tail=int(cfg["sr"] * 1.0))
 
 
 def _embed_muq(handle, path, cfg):
@@ -852,11 +695,10 @@ def _embed_muq(handle, path, cfg):
     for c in _iter_chunks(y, chunk_len, pad=True, min_tail=int(sr * 1.0)):
         if processor is not None:
             try:
-                inputs = processor(
-                    c, sampling_rate=sr, return_tensors="pt")
-                # On prend le 1er tenseur (input_values / input_features)
-                # et on l'envoie POSITIONNELLEMENT : `MuQ.forward` n'aime
-                # ni `input_values` ni `x` en kwarg selon les versions.
+                inputs = processor(c, sampling_rate=sr, return_tensors="pt")
+                # Take the first tensor (input_values / input_features) and
+                # pass it positionally: `MuQ.forward` does not accept
+                # `input_values` or `x` as kwargs across all versions.
                 x = next(iter(inputs.values())).to(device)
             except Exception:
                 x = None
@@ -871,19 +713,15 @@ def _embed_muq(handle, path, cfg):
         with torch.no_grad():
             out = _call_muq_forward(model, x)
 
-        vec = _select_hidden(out, layer)          # (1, T, D)
+        vec = _select_hidden(out, layer)
         embs.append(vec.mean(dim=1).cpu().numpy()[0])
     return np.mean(embs, axis=0)
 
 
 def _call_muq_forward(model, x):
-    """Plusieurs conventions d'appel : la signature de MuQ.forward varie
-    selon la version du paquet pip. On essaie `x` positionnel d'abord,
-    puis le kwarg `input_values` (au cas ou).
+    """Try the various conventions accepted by `MuQ.forward` across versions.
 
-    `AttributeError` est capturee : sur transformers >= 4.48 le dispatch
-    d'attention lit `config._attn_implementation` sur un `EasyDict` et leve
-    cet attribut si `_patch_easydict_attn()` n'a pas pu s'appliquer.
+    Positional `x` first, then the `input_values` kwarg.
     """
     attempts = (
         lambda: model(x, output_hidden_states=True),
@@ -897,8 +735,8 @@ def _call_muq_forward(model, x):
         except (TypeError, ValueError, KeyError, AttributeError) as e:
             last_err = e
     raise RuntimeError(
-        "MuQ : aucun appel de forward n'a fonctionne. "
-        f"Derniere erreur : {last_err!r}"
+        "MuQ: no forward call succeeded. "
+        f"Last error: {last_err!r}"
     )
 
 
@@ -912,37 +750,39 @@ def _embed_musicfm(handle, path, cfg):
     device = _device()
     embs = []
     for c in _iter_chunks(y, chunk_len, pad=True,
-                        min_tail=int(cfg["sr"] * 1.0)):
+                          min_tail=int(cfg["sr"] * 1.0)):
         x = torch.from_numpy(c).float().unsqueeze(0).to(device)
-        with torch.no_grad():                        # <-- requis : sinon
-            hidden = _musicfm_features(model, x, layer)  # grad -> .numpy() KO
+        with torch.no_grad():  # required, otherwise grad -> .numpy() fails
+            hidden = _musicfm_features(model, x, layer)
         if hidden.dim() == 3:
-            hidden = hidden.mean(dim=1)           # (B, D)
+            hidden = hidden.mean(dim=1)
         elif hidden.dim() != 2:
             raise TypeError(
-                f"MusicFM : sortie de dim {hidden.dim()} "
-                f"(shape={tuple(hidden.shape)}) - attendu 2D/3D.")
-        embs.append(hidden.detach().cpu().numpy()[0])  # `.detach()` ceinture-bretelles
+                f"MusicFM: output of dim {hidden.dim()} "
+                f"(shape={tuple(hidden.shape)}) - expected 2D or 3D.")
+        embs.append(hidden.detach().cpu().numpy()[0])
     return np.mean(embs, axis=0)
 
 
 def _musicfm_features(model, x, layer):
-    """Extrait un tenseur (B, T, D) ou (B, D) depuis MusicFM25Hz.
+    """Extract a `(B, T, D)` or `(B, D)` tensor from `MusicFM25Hz`.
 
-    - On essaie `get_latent` EN PREMIER : c'est la methode d'embedding
-      officielle et elle ne depend pas de `output_hidden_states`.
-    - `forward(x, output_hidden_states=True)` est PROBLEMATIQUE sur certains
-      clones : `forward` oublie de propager `output_hidden_states` a
-      `get_latent`, puis fait `latents["hidden_states"]` -> KeyError. On le
-      garde en dernier recours uniquement.
-    - On evite `get_mse` : c'est la loss d'entrainement (RVQ), qui exige
-      `quantizer_melspec_2048` non initialise ici.
+    Attempt order:
+      1. `get_latent(x, layer=...)` - official entry point.
+      2. `get_latent(x)`.
+      3. `forward(x, output_hidden_states=True)` - may fail on some clones
+         because `forward` does not propagate `output_hidden_states` to
+         `get_latent` and then indexes a missing key.
+      4. `forward(x)` and `get_predictions(x)`.
+
+    `get_mse` is skipped: it is the training loss (RVQ) and requires
+    `quantizer_melspec_2048` which is not initialized here.
     """
     attempts = (
         ("get_latent(x, layer=...)", lambda: model.get_latent(x, layer=layer)),
         ("get_latent(x)", lambda: model.get_latent(x)),
         ("forward(x, output_hidden_states=True)",
-        lambda: model(x, output_hidden_states=True)),
+         lambda: model(x, output_hidden_states=True)),
         ("forward(x)", lambda: model(x)),
         ("get_predictions(x)", lambda: model.get_predictions(x)),
     )
@@ -951,7 +791,7 @@ def _musicfm_features(model, x, layer):
     for _, call in attempts:
         try:
             out = call()
-        except Exception as e:                # on veut laisser passer tout
+        except Exception as e:
             last_err = e
             continue
         try:
@@ -961,26 +801,24 @@ def _musicfm_features(model, x, layer):
             continue
 
     methods = [m for m in dir(model)
-            if not m.startswith("_") and callable(getattr(model, m, None))]
+               if not m.startswith("_") and callable(getattr(model, m, None))]
     raise RuntimeError(
-        "MusicFM : aucune methode d'extraction n'a fonctionne. "
-        f"Methodes dispo sur le modele : {methods}\n"
-        f"Derniere erreur : {last_err!r}"
+        "MusicFM: no extraction method succeeded. "
+        f"Available methods on the model: {methods}\n"
+        f"Last error: {last_err!r}"
     )
 
 
 def _musicfm_to_tensor(out, layer):
-    """Ramene une sortie MusicFM a un tenseur 2D/3D.
+    """Reduce a MusicFM output to a 2D or 3D tensor.
 
-    Ordre volontaire : d'abord les MODELOUTPUT (attributs typés), puis les
-    dicts (avec acces cle `hidden_states` / `last_hidden_state`), puis les
-    tuples/lists. Ainsi un `ModelOutput` HF est traite AVANT sa branche
-    `isinstance(..., dict)` (car `ModelOutput` herite d'`OrderedDict`).
+    Order: typed ModelOutput attributes, then dict-like access, then
+    tuples/lists. This ensures a HF `ModelOutput` (an `OrderedDict` subclass)
+    is handled via its typed attributes before the dict branch.
     """
     if torch.is_tensor(out):
         return out
 
-    # 1) ModelOutput-like : attributs typés
     hs = getattr(out, "hidden_states", None)
     if hs is not None and not isinstance(hs, (str, bytes)):
         idx = layer if -len(hs) <= layer < len(hs) else len(hs) - 1
@@ -989,31 +827,28 @@ def _musicfm_to_tensor(out, layer):
     if lhs is not None:
         return _musicfm_to_tensor(lhs, layer)
 
-    # 2) dict / ModelOutput passe par le dict-like
     if isinstance(out, dict):
         for k in ("embeddings", "features", "latent", "mse", "x",
-                "hidden_states", "last_hidden_state"):
+                  "hidden_states", "last_hidden_state"):
             v = out.get(k)
             if v is not None:
                 return _musicfm_to_tensor(v, layer)
         vals = list(out.values())
         if not vals:
-            raise TypeError("MusicFM : dict vide.")
+            raise TypeError("MusicFM: empty dict.")
         tensor_vals = [v for v in vals if torch.is_tensor(v) and v.dim() >= 2]
         if tensor_vals:
             return _musicfm_to_tensor(tensor_vals[-1], layer)
         idx = layer if 0 <= layer < len(vals) else len(vals) - 1
         return _musicfm_to_tensor(vals[idx], layer)
 
-    # 3) tuples / lists (ex. liste des hidden states couche par couche)
     if isinstance(out, (tuple, list)):
         if not out:
-            raise TypeError("MusicFM : sequence vide.")
+            raise TypeError("MusicFM: empty sequence.")
         idx = layer if 0 <= layer < len(out) else len(out) - 1
         return _musicfm_to_tensor(out[idx], layer)
 
-    raise TypeError(
-        f"MusicFM : sortie non reconnue ({type(out)}).")
+    raise TypeError(f"MusicFM: unrecognized output ({type(out)}).")
 
 
 _EMBEDDERS = {
@@ -1026,42 +861,33 @@ _EMBEDDERS = {
 }
 
 
-# Extracteurs "par chunk" (Axis 1). Ne renvoient pas la moyenne : la LISTE
-# des embeddings par chunk. Utilises uniquement par
-# `get_embeddings_with_chunks`. Un modele absent de ce dict renvoie
-# NotImplementedError sur `get_embeddings_with_chunks`.
+# Per-chunk extractors (used only by `get_embeddings_with_chunks`).
+# Models absent from this dict raise `NotImplementedError`.
 _EMBED_CHUNKERS = {
     "clap": _embed_clap_chunks,
     "larger_clap_music": _embed_clap_chunks,
 }
 
 
-# %% Cellule 4-bis - Embedders multi-layers (sweep de couches)
-# But : extraire TOUTES les couches d'un seul forward par morceau, puis les
-# pooler independamment. Les transformers calculent de toute facon tous les
-# hidden states dans une passe ; `layer` n'est qu'une indexation apres coup.
-# Ce module ajoute donc un cache multi-layer INDEPENDANT de `layer`.
-#
-# Limitation : `clap`/`larger_clap_music` n'exposent pas de `hidden_states`
-# comparables a du texte ; leur `clap_pool="mean_hidden"` deja existant est
-# la voie recommandee pour ce modele-la. MuQ expose `hidden_states` comme
-# MERT -- ajouter son embedder ici serait trivial si besoin, mais n'est pas
-# fait par defaut (le sweep est surtout demande pour mert_* et musicfm).
+# %% Cell 4-bis - Multi-layer embedders
+# One forward per chunk extracts all hidden states; each layer is then pooled.
+# CLAP has no useful `hidden_states`; use its `clap_pool="mean_hidden"` option
+# instead of a sweep.
 
 def _extract_all_layers(out):
-    """Retourne {layer_idx: tenseur} depuis une sortie de modele.
+    """Return `{layer_idx: tensor}` from a model output.
 
-    Strategie (ordre de priorite) :
-      1. `out.hidden_states[index]` -> {0..N}
-      2. `out.last_hidden_state`    -> {0}
+    Strategy:
+      1. `out.hidden_states[i]` -> `{0..N}`
+      2. `out.last_hidden_state` -> `{0}`
       3. dict-like (`hidden_states` / `last_hidden_state`)
-      4. tuple/list de tenseurs      -> traite comme sequence de layers
-    Renvoie {} si rien d'exploitable (le caller decide quoi faire).
+      4. tuple/list of tensors -> treated as a sequence of layers
+
+    Returns `{}` if nothing usable.
     """
     if torch.is_tensor(out):
         return {0: out}
 
-    # 1) ModelOutput.hidden_states
     hs = getattr(out, "hidden_states", None)
     if hs is not None and not isinstance(hs, (str, bytes)):
         try:
@@ -1071,12 +897,10 @@ def _extract_all_layers(out):
         if n > 0:
             return {i: hs[i] for i in range(n)}
 
-    # 2) ModelOutput.last_hidden_state
     lhs = getattr(out, "last_hidden_state", None)
     if torch.is_tensor(lhs):
         return {0: lhs}
 
-    # 3) dict-like (`ModelOutput` est aussi un dict-like)
     if isinstance(out, dict):
         for key in ("hidden_states", "last_hidden_state"):
             v = out.get(key)
@@ -1089,8 +913,6 @@ def _extract_all_layers(out):
         if tensor_vals:
             return {0: tensor_vals[-1]}
 
-    # 4) tuple / list : soit les hidden_states en sequence (tous tenseurs),
-    #    soit un tuple de sorties HF (recurse sur le dernier element).
     if isinstance(out, (tuple, list)) and out:
         if all(torch.is_tensor(t) and t.dim() >= 2 for t in out):
             return {i: out[i] for i in range(len(out))}
@@ -1100,7 +922,7 @@ def _extract_all_layers(out):
 
 
 def _pool_hidden_per_layer(tensor):
-    """Pool temporel (B, T, D) -> (B, D), ou (B, D) -> (B, D). None si inattendu."""
+    """Pool `(B, T, D)` -> `(B, D)`; return `(B, D)` unchanged; None otherwise."""
     if not torch.is_tensor(tensor):
         return None
     if tensor.dim() == 3:
@@ -1111,13 +933,10 @@ def _pool_hidden_per_layer(tensor):
 
 
 def _embed_hidden_states_all_layers(handle, path, cfg, pad,
-                                   min_tail=None, layers=None):
-    """Variante multi-layers de `_embed_hidden_states`.
+                                    min_tail=None, layers=None):
+    """Multi-layer variant of `_embed_hidden_states`: one forward per chunk.
 
-    Un SEUL forward par chunk ; on poole ensuite chaque hidden state. Le cout
-    est celui d'UN forward (contre N pour N appels a `_embed_hidden_states`).
-    `layers` : None = toutes les couches disponibles, sinon sous-ensemble de
-    labels (indices 0..N dans `hidden_states`).
+    `layers`: None = all layers, or a subset of layer indices.
     """
     sr = int(cfg["sr"])
     chunk_len = int(cfg["chunk_sec"] * sr)
@@ -1129,7 +948,7 @@ def _embed_hidden_states_all_layers(handle, path, cfg, pad,
 
     layers_set = None if layers is None else set(int(l) for l in layers)
 
-    per_chunk = []  # liste de dicts {layer_idx: (D,)}
+    per_chunk = []
     for c in _iter_chunks(y, chunk_len, pad=pad, min_tail=min_tail):
         inputs = processor(c, sampling_rate=sr, return_tensors="pt").to(device)
         if (input_arg and input_arg != "input_values"
@@ -1145,8 +964,8 @@ def _embed_hidden_states_all_layers(handle, path, cfg, pad,
         all_layers = _extract_all_layers(out)
         if not all_layers:
             raise RuntimeError(
-                f"{type(model).__name__} n'expose aucun hidden state "
-                "exploitable ; sweep multi-layer impossible."
+                f"{type(model).__name__} exposes no usable hidden states; "
+                "multi-layer sweep impossible."
             )
 
         chunk_result = {}
@@ -1172,23 +991,18 @@ def _embed_hidden_states_all_layers(handle, path, cfg, pad,
 
 
 def _embed_mert_all_layers(handle, path, cfg, layers=None):
-    """MERT : variante multi-layers, un seul forward par chunk.
-
-    Wrapper fin au-dessus de `_embed_hidden_states_all_layers` (meme
-    politique de padding que `_embed_mert`).
-    """
+    """MERT multi-layer wrapper (same padding policy as `_embed_mert`)."""
     return _embed_hidden_states_all_layers(
         handle, path, cfg, pad=True,
         min_tail=int(cfg["sr"] * 1.0), layers=layers)
 
 
 def _musicfm_try_extract_all(model, x):
-    """Essaie d'extraire TOUS les hidden states en UN SEUL forward.
+    """Try to extract ALL hidden states in one forward.
 
-    Renvoie {layer_idx: tenseur} si la fast-path fonctionne, sinon `None`
-    (le caller bascule sur le per-layer lent).
+    Returns `{layer_idx: tensor}` if the fast path works, else None (caller
+    falls back to the slower per-layer path).
     """
-    # 1) forward classique avec output_hidden_states=True
     try:
         out = model(x, output_hidden_states=True)
         layers = _extract_all_layers(out)
@@ -1197,7 +1011,6 @@ def _musicfm_try_extract_all(model, x):
     except Exception:
         pass
 
-    # 2) get_latent() sans layer : peut exposer hidden_states selon le clone
     if hasattr(model, "get_latent"):
         try:
             out = model.get_latent(x)
@@ -1211,18 +1024,17 @@ def _musicfm_try_extract_all(model, x):
 
 
 def _musicfm_fallback_per_layer(handle, path, cfg, layers):
-    """Fallback lent : 1 forward per layer demande.
+    """Slow fallback: one forward per requested layer.
 
-    Utilise uniquement si `_musicfm_try_extract_all` echoue. Sans `layers`,
-    on retombe sur les 12 couches standard du transformer MusicFM (1-indexed,
-    coherent avec `cfg["layer"]`).
+    Without an explicit `layers`, tries the 12 standard transformer layers of
+    MusicFM (1-indexed, matching `cfg["layer"]`).
     """
     if layers is None:
         layers = list(range(1, 13))
-        print(f"  [musicfm] fallback per-layer sans liste explicite ; "
-              f"essai sur {layers}")
+        print(f"  [musicfm] per-layer fallback without explicit list; "
+              f"trying {layers}")
     else:
-        print(f"  [musicfm] fallback per-layer : {len(layers)} forwards/track")
+        print(f"  [musicfm] per-layer fallback: {len(layers)} forwards/track")
     results = {}
     for l in layers:
         cfg_l = dict(cfg)
@@ -1232,7 +1044,7 @@ def _musicfm_fallback_per_layer(handle, path, cfg, layers):
 
 
 def _embed_musicfm_all_layers(handle, path, cfg, layers=None):
-    """MusicFM : variante multi-layers, fast-path + fallback per-layer."""
+    """MusicFM multi-layer variant: fast path plus per-layer fallback."""
     sr = int(cfg["sr"])
     chunk_len = int(cfg["chunk_sec"] * sr)
     y, _ = librosa.load(str(path), sr=sr, mono=True)
@@ -1249,7 +1061,6 @@ def _embed_musicfm_all_layers(handle, path, cfg, layers=None):
             all_layers = _musicfm_try_extract_all(model, x)
 
         if all_layers is None:
-            # Fast-path indisponible : bascule per-layer
             return _musicfm_fallback_per_layer(handle, path, cfg, layers)
 
         chunk_result = {}
@@ -1281,13 +1092,13 @@ _ALL_LAYER_EMBEDDERS = {
 }
 
 
-# %% Cellule 5 - Cache disque
+# %% Cell 5 - Disk cache
 def _cfg_slug(cfg):
     return "_".join(f"{k}{cfg[k]}" for k in sorted(cfg))
 
 
 def _model_kwargs_slug(model_name):
-    """Suffixe de cache derive de `model_kwargs` (vide si aucun)."""
+    """Cache suffix derived from `model_kwargs` (empty if none)."""
     kw = MODELS[model_name].get("model_kwargs") or {}
     if not kw:
         return ""
@@ -1302,11 +1113,7 @@ def cache_dir(model_name, playlist_tag):
 
 
 def cache_dir_all_layers(model_name, playlist_tag):
-    """Cache multi-layer : INDEPENDANT du `layer` de `embed_cfg`.
-
-    On supprime `layer` de la cle de cache pour que changer le layer choisi
-    (mono-layer) n'invalide jamais le sweep multi-layer deja calcule.
-    """
+    """Multi-layer cache: independent of the mono-layer `layer` field."""
     cfg = MODELS[model_name]["embed_cfg"]
     cfg_no_layer = {k: v for k, v in cfg.items() if k != "layer"}
     base = EMBED_ROOT / model_name / playlist_tag / _cfg_slug(cfg_no_layer)
@@ -1315,26 +1122,21 @@ def cache_dir_all_layers(model_name, playlist_tag):
 
 
 def cache_dir_chunks(model_name, playlist_tag):
-    """Cache des chunks (Axis 1) : sous-dossier `chunks/` dedie.
-
-    Separe du cache des moyennes (`cache_dir`), donc charger les chunks
-    n'invalide JAMAIS le cache de `get_embeddings` et reciproquement.
-    """
+    """Chunk cache: dedicated `chunks/` subdir under the mean cache."""
     return cache_dir(model_name, playlist_tag) / "chunks"
 
 
 def get_embeddings(model_name, wav_dir, playlist_tag, force=False):
-    """Retourne (embeddings L2-normalisees, noms) pour un modele et une playlist.
+    """Return `(embeddings, names)` for a model and playlist.
 
-    - Reutilise le cache disque si `meta.json` correspond au modele, a
-      `embed_cfg`, a `model_kwargs` et a `EMBED_VERSION`. Changer de playlist,
-      d'`embed_cfg` ou de `model_kwargs` -> recalcul pour CE modele uniquement ;
-      changer de metrique -> NON (on relit le cache).
-    - `force=True` recalcule et ecrase le cache.
+    - Reuses disk cache when `meta.json` matches `model_id`, `embed_cfg`,
+      `model_kwargs`, and `EMBED_VERSION`.
+    - `force=True` recomputes and overwrites the cache.
+    - Embeddings are L2-normalized (cosine similarity = dot product).
     """
     if model_name not in MODELS:
         raise KeyError(
-            f"Modele inconnu : {model_name!r}. Disponibles : {available_models()}"
+            f"Unknown model: {model_name!r}. Available: {available_models()}"
         )
 
     cache = cache_dir(model_name, playlist_tag)
@@ -1357,7 +1159,7 @@ def get_embeddings(model_name, wav_dir, playlist_tag, force=False):
 
     wav_files = sorted(Path(wav_dir).glob("*.wav"))
     if not wav_files:
-        raise FileNotFoundError(f"Aucun WAV trouve dans {wav_dir}.")
+        raise FileNotFoundError(f"No WAV found in {wav_dir}.")
 
     handle = load_model(model_name)
     embed_fn = _EMBEDDERS[model_name]
@@ -1372,7 +1174,6 @@ def get_embeddings(model_name, wav_dir, playlist_tag, force=False):
             print(f"  [{i}/{len(wav_files)}] {time.time() - t0:.1f}s")
 
     embeddings = np.vstack(vectors)
-    # Normalisation L2 : similarite cosinus = simple produit scalaire.
     embeddings /= np.linalg.norm(embeddings, axis=1, keepdims=True) + 1e-9
 
     cache.mkdir(parents=True, exist_ok=True)
@@ -1396,55 +1197,31 @@ def get_embeddings(model_name, wav_dir, playlist_tag, force=False):
 
 
 def get_embeddings_with_chunks(model_name, wav_dir, playlist_tag, force=False):
-    """Comme `get_embeddings` mais retourne AUSSI les embeddings par chunk.
-
-    Axis 1 : permet des similarites fine-grained (MaxSim, top-k mean sur la
-    matrice inter-chunks) sans repayer les forwards.
-
-    Parameters
-    ----------
-    model_name : str
-        Cle dans `MODELS`. Doit avoir un extracteur dans `_EMBED_CHUNKERS`
-        (`clap`, `larger_clap_music` actuellement).
-    wav_dir : str | Path
-    playlist_tag : str
-    force : bool
-        Recalcule et ecrase le cache chunks.
+    """Like `get_embeddings` but also returns per-chunk embeddings.
 
     Returns
     -------
     chunks : list[np.ndarray]
-        Liste par morceau, chaque element `(m_i, dim)` L2-normalise par
-        ligne (chaque chunk est un vecteur unitaire). `m_i` varie par
-        morceau (duree / `chunk_sec`, arrondi superieur, dernier chunk
-        eventuellement plus court). Longueur de la liste = n_tracks.
+        One `(m_i, dim)` array per track, L2-normalized per row (`m_i` may
+        vary per track).
     embeddings : np.ndarray, (n_tracks, dim)
-        L2-normalisees, identique a ce que renverrait `get_embeddings` pour
-        le meme couple modele/playlist (moyenne des chunks bruts, puis L2).
+        L2-normalized, identical to `get_embeddings` for the same
+        model/playlist.
     names : list[str]
-        Ordre des WAV (identique a `get_embeddings`).
+        Track order (same as `get_embeddings`).
 
-    Cache
-    -----
-    Sous-dossier dedie `chunks/` sous `cache_dir(model_name, playlist_tag)`.
-    Version independante `CHUNKS_VERSION`. `force=True` recalcule.
-
-    Notes
-    -----
-    - Les chunks stockes sont L2-normalises AVANT sauvegarde (cosine sim =
-      simple produit scalaire en aval). L'embedding moyen est derive des
-      chunks BRUTS (avant normalisation) pour rester strictement identique
-      a `get_embeddings` ; les deux sont sauvegardes.
-    - Ne modifie PAS le cache des moyennes (`get_embeddings`).
+    The chunk cache lives in a dedicated `chunks/` subdir with its own
+    `CHUNKS_VERSION`; loading chunks never invalidates the mean cache and
+    vice versa. Only models registered in `_EMBED_CHUNKERS` are supported.
     """
     if model_name not in MODELS:
         raise KeyError(
-            f"Modele inconnu : {model_name!r}. Disponibles : {available_models()}"
+            f"Unknown model: {model_name!r}. Available: {available_models()}"
         )
     if model_name not in _EMBED_CHUNKERS:
         raise NotImplementedError(
-            f"Pas d'extracteur de chunks pour {model_name!r}. "
-            f"Disponibles : {list(_EMBED_CHUNKERS)}."
+            f"No chunk extractor for {model_name!r}. "
+            f"Available: {list(_EMBED_CHUNKERS)}."
         )
 
     cache = cache_dir_chunks(model_name, playlist_tag)
@@ -1465,8 +1242,8 @@ def get_embeddings_with_chunks(model_name, wav_dir, playlist_tag, force=False):
                 and meta.get("embed_cfg") == expected_cfg
                 and (meta.get("model_kwargs") or {}) == expected_kw
                 and meta.get("version") == CHUNKS_VERSION):
-            flat = np.load(chunks_file)         # deja L2-normalise par ligne
-            offsets = np.load(offsets_file)     # (n_tracks + 1,)
+            flat = np.load(chunks_file)
+            offsets = np.load(offsets_file)
             names = [str(n) for n in np.load(names_file)]
             embs = np.load(emb_file)
             chunks = [
@@ -1476,28 +1253,28 @@ def get_embeddings_with_chunks(model_name, wav_dir, playlist_tag, force=False):
             n_total = int(offsets[-1])
             print(f"[cache-chunks] {model_name} | {playlist_tag} -> "
                   f"{len(names)} tracks, {n_total} chunks "
-                  f"(moy {n_total / max(1, len(names)):.1f}/track), "
+                  f"(avg {n_total / max(1, len(names)):.1f}/track), "
                   f"dim={flat.shape[1]}")
             return chunks, embs, names
 
     wav_files = sorted(Path(wav_dir).glob("*.wav"))
     if not wav_files:
-        raise FileNotFoundError(f"Aucun WAV trouve dans {wav_dir}.")
+        raise FileNotFoundError(f"No WAV found in {wav_dir}.")
 
     handle = load_model(model_name)
     chunk_fn = _EMBED_CHUNKERS[model_name]
     cfg = MODELS[model_name]["embed_cfg"]
 
     t0 = time.time()
-    all_chunks_raw = []      # concatenation des chunks bruts
-    chunk_counts = []        # nombre de chunks par morceau
-    vectors_mean = []        # moyenne brute par morceau (avant L2)
+    all_chunks_raw = []
+    chunk_counts = []
+    vectors_mean = []
     names = []
     for i, f in enumerate(wav_files, 1):
         cl = chunk_fn(handle, f, cfg)
         if not cl:
             raise RuntimeError(
-                f"{model_name} : aucun chunk produit sur {f.name}.")
+                f"{model_name}: no chunk produced for {f.name}.")
         chunk_counts.append(len(cl))
         all_chunks_raw.extend(cl)
         vectors_mean.append(np.mean(cl, axis=0))
@@ -1547,51 +1324,33 @@ def get_embeddings_with_chunks(model_name, wav_dir, playlist_tag, force=False):
 
 def get_embeddings_all_layers(model_name, wav_dir, playlist_tag,
                               force=False, layers=None):
-    """Retourne ({layer: (n_tracks, dim)}, noms, [layers]) pour un modele.
+    """Return `({layer_idx: (n_tracks, dim)}, names, [layers])`.
 
-    Un SEUL forward par morceau : tous les hidden states sont extraits de la
-    meme passe, puis moyennes par couche. Cf. `get_embeddings` pour le
-    contrat mono-layer.
+    A single forward per chunk extracts all hidden states at once, then pools
+    each layer. See `get_embeddings` for the mono-layer contract.
 
     Parameters
     ----------
-    model_name : str
-        Cle dans `MODELS`. Doit avoir un embedder dans `_ALL_LAYER_EMBEDDERS`
-        (`mert_95m`, `mert_330m`, `musicfm` actuellement).
-    wav_dir : str | Path
-    playlist_tag : str
-    force : bool
-        Recalcule et ecrase le cache multi-layer.
     layers : list[int] | None
-        None = toutes les couches disponibles. List = sous-ensemble (largement
-        recommande pour `musicfm` si la fast-path echoue : le fallback
-        per-layer coute 1 forward par layer demande).
+        None = all available layers. Otherwise, restrict to this subset (useful
+        for `musicfm` when its fast path is unavailable: the per-layer fallback
+        costs one forward per requested layer).
 
-    Returns
-    -------
-    embeddings_by_layer : dict {layer_idx: (n_tracks, dim) L2-normalisees}
-    names : list[str]
-    layers : list[int] ordonnee
-
-    Notes de cache
-    --------------
-    - Le cache multi-layer ne depend PAS du `layer` de `embed_cfg` : changer
-      le layer mono-layer ne declenche JAMAIS un recalcul du sweep.
-    - Reutiliser `force=False` apres un sweep renvoie immediatement toutes
-      les couches deja calculees. Pour etendre un cache partiel (ex. construit
-      avec `layers=[3,6,9,12]`) a davantage de couches, relancer avec
-      `force=True`.
+    The multi-layer cache is independent of the mono-layer `layer` field of
+    `embed_cfg`, so switching layers never invalidates a sweep. After a sweep,
+    `force=False` returns all cached layers immediately. To extend a partial
+    cache, rerun with `force=True`.
     """
     if model_name not in MODELS:
         raise KeyError(
-            f"Modele inconnu : {model_name!r}. Disponibles : {available_models()}"
+            f"Unknown model: {model_name!r}. Available: {available_models()}"
         )
     if model_name not in _ALL_LAYER_EMBEDDERS:
         raise NotImplementedError(
-            f"Pas d'embedder multi-layer pour {model_name!r}. "
-            f"Disponibles : {list(_ALL_LAYER_EMBEDDERS)}. "
-            "(Le sweep multi-layer n'a de sens que pour les modeles exposes "
-            "via `hidden_states`, ce qui n'est pas le cas de CLAP.)"
+            f"No multi-layer embedder for {model_name!r}. "
+            f"Available: {list(_ALL_LAYER_EMBEDDERS)}. "
+            "(The sweep only makes sense for models exposing `hidden_states` "
+            "directly, which CLAP does not.)"
         )
 
     cache = cache_dir_all_layers(model_name, playlist_tag)
@@ -1622,27 +1381,27 @@ def get_embeddings_all_layers(model_name, wav_dir, playlist_tag,
             print(
                 f"[cache-all] {model_name} | {playlist_tag} -> "
                 f"{len(embeddings_by_layer)} layers "
-                f"(sur {len(cached_layers)} en cache), "
+                f"(of {len(cached_layers)} cached), "
                 f"{len(names)} tracks"
             )
             return embeddings_by_layer, names, sorted(embeddings_by_layer)
 
     wav_files = sorted(Path(wav_dir).glob("*.wav"))
     if not wav_files:
-        raise FileNotFoundError(f"Aucun WAV trouve dans {wav_dir}.")
+        raise FileNotFoundError(f"No WAV found in {wav_dir}.")
 
     handle = load_model(model_name)
     embed_fn = _ALL_LAYER_EMBEDDERS[model_name]
     cfg = MODELS[model_name]["embed_cfg"]
 
     t0 = time.time()
-    per_layer_vectors = {}  # layer -> list of (D,)
+    per_layer_vectors = {}
     names = []
     for i, f in enumerate(wav_files, 1):
         track_layers = embed_fn(handle, f, cfg, layers=layers)
         if not track_layers:
             raise RuntimeError(
-                f"{model_name} : aucune couche extraite sur {f.name}."
+                f"{model_name}: no layer extracted for {f.name}."
             )
         names.append(f.stem)
         for layer_idx, v in track_layers.items():
@@ -1652,8 +1411,8 @@ def get_embeddings_all_layers(model_name, wav_dir, playlist_tag,
 
     if not per_layer_vectors:
         raise RuntimeError(
-            f"{model_name} : aucune couche extraite. Le forward n'expose pas "
-            "de hidden_states exploitables (fallback per-layer necessaire ?)"
+            f"{model_name}: no layer extracted. The forward does not expose "
+            "usable hidden_states (fallback per-layer needed?)."
         )
 
     layers_out = sorted(per_layer_vectors.keys())
