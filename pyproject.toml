@@ -1,32 +1,3 @@
-[build-system]
-requires = ["setuptools>=68", "wheel"]
-build-backend = "setuptools.build_meta"
-
-[project]
-name = "playlist-similarity"
-version = "0.1.0"
-description = "Benchmark of audio embedding models for playlist similarity"
-readme = "README.md"
-requires-python = ">=3.10"
-authors = [
-    { name = "Constant Boulnois", email = "constantboulnois@gmail.com" },
-]
-license = { text = "All rights reserved" }
-dependencies = [
-    "numpy",
-    "scipy",
-    "librosa",
-    "torch",
-    "transformers>=4.44,<4.48",
-    "huggingface-hub",
-    "plotly",
-    "ipywidgets",
-    "ipython",
-]
-
-[project.optional-dependencies]
-musicfm = ["torchaudio", "einops"]
-muq = ["muq", "easydict"]
-
-[tool.setuptools.packages.find]
-where = ["src"]
+Get-ChildItem -Path src -Recurse -Filter *.py |
+  Select-String -Pattern '^\s*(from|import)\s+(data_prep|model_zoo|benchmark_metrics|clap_diagnostics|graph_postprocess)\b' |
+  ForEach-Object { "{0}:{1}: {2}" -f $_.Path, $_.LineNumber, $_.Line.Trim() }
