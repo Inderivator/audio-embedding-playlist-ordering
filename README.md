@@ -228,7 +228,7 @@ application, and not yet a validated deliverable.
 
 ## Repository structure
 
-    disco-house-sort/
+    audio-embedding-eval/
     ├── README.md                    # entry point — this document
     ├── LICENSE
     ├── pyproject.toml               # packaging + dependencies (installable package)
