@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "playlist-similarity"
+version = "0.1.0"
+description = "Benchmark of audio embedding models for playlist similarity"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [
+    { name = "Constant Boulnois", email = "constantboulnois@gmail.com" },
+]
+license = { text = "All rights reserved" }
+dependencies = [
+    "numpy",
+    "librosa",
+    "torch",
+    "transformers>=4.44,<4.48",
+    "huggingface-hub",
+    "plotly",
+    "ipywidgets",
+]
+
+[project.optional-dependencies]
+musicfm = ["torchaudio", "einops"]
+muq = ["muq", "easydict"]
+dev = ["pytest"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
