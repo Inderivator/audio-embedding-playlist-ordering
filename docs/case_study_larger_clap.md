@@ -1,44 +1,39 @@
-# Étude de cas — rejet de `larger_clap_music`
+# Case Study — Rejection of `larger_clap_music`
 
-> **Statut :** **complet** (migré de `README.md` + `notebooks/Documentation.md`).
->
-> **Informations manquantes (à compléter plus tard) :**
-> - Réconcilier « 7 hypothèses » (texte du README) avec les 5 lignes du
->   tableau ci-dessous.
+> **Status:** **complete**. The previous "missing information" note (reconciling
+> "7 hypotheses" from the README text against the 5 rows of the table below) is
+> resolved: there are only 5 hypotheses, and the `README.md` has been corrected
+> accordingly.
 
-## Contexte
+## Context
 
-`laion/larger_clap_music` produisait des embeddings quasi-colinéaires
-(cosinus moyen ≈ 0.95) sur `Playlist_Test`, rendant la représentation
-inutilisable pour la tâche. Un diagnostic structuré a éliminé toutes les
-hypothèses de bug plausibles.
+`laion/larger_clap_music` produced near-collinear embeddings
+(mean cosine ≈ 0.95) on `Playlist_Test`, making the representation unusable for
+the task. A structured diagnostic ruled out every plausible bug hypothesis.
 
 ## Diagnostic
 
-| Hypothèse | Test | Résultat |
+| Hypothesis | Test | Result |
 |---|---|---|
-| Le preprocessing diffère de `clap` | Config diff | Écartée — identiques |
-| Choix du pooling | `pooler` vs `mean_hidden` | Écartée — 0.953 vs 0.961, pas de gain |
-| Bug de chargement dans `model_zoo` | Forward probe sur 9 morceaux | Écartée — `clap` min=0.532/mean=0.717 vs `larger` min=0.920/mean=0.980 |
-| Anisotropie récupérable par centrage | Ablation centrage | Écartée — kNN@1 +0.017 seulement ; kNN@5 max 0.310 vs 0.800 pour `clap` |
-| Bug de chargement / cache hors `model_zoo` | Pipeline HF vanilla | Écartée — effondrement confirmé (min=0.819, mean=0.936, 193.9M params) |
+| Preprocessing differs from `clap` | Config diff | Ruled out — identical |
+| Pooling choice | `pooler` vs `mean_hidden` | Ruled out — 0.953 vs 0.961, no gain |
+| Loading bug in `model_zoo` | Forward probe on 9 tracks | Ruled out — `clap` min=0.532/mean=0.717 vs `larger` min=0.920/mean=0.980 |
+| Anisotropy recoverable by centering | Centering ablation | Ruled out — kNN@1 +0.017 only; kNN@5 max 0.310 vs 0.800 for `clap` |
+| Loading / cache bug outside `model_zoo` | Vanilla HF pipeline | Ruled out — collapse confirmed (min=0.819, mean=0.936, 193.9M params) |
 
 ## Verdict
 
-Le checkpoint lui-même est plat. Ce n'est pas un bug du pipeline et ce n'est
-pas récupérable sans réentraînement : le modèle est inutilisable pour cette
-tâche. `clap` (`laion/clap-htsat-unfused`) reste le checkpoint CLAP de
-référence.
+The checkpoint itself is flat. This is not a pipeline bug, and it is not
+recoverable without retraining: the model is unusable for this task.
+`clap` (`laion/clap-htsat-unfused`) remains the reference CLAP checkpoint.
 
-## Ce que cette étude de cas démontre (sur le plan méthodologique)
+## What this case study demonstrates (methodologically)
 
-- Une **démarche d'élimination d'hypothèses** structurée, appliquée à un
-  modèle candidat, avant de le rejeter : preprocessing → pooling →
-  chargement → ablation (centrage) → validation par une implémentation
-  indépendante (pipeline HF vanilla).
-- La distinction entre **artefact de pipeline** et **limite intrinsèque du
-  checkpoint** : le cas est ici tranché en faveur de la seconde.
-- Un principe réutilisable : *un mauvais modèle ne se rattrape pas par du
-  post-traitement* — le centrage n'apporte qu'un gain marginal (+0.017 de
-  kNN@1) parce que le problème est en amont (embeddings plats), pas dans
-  l'anisotropie.
+- A **structured hypothesis-elimination process**, applied to a candidate model
+  before rejecting it: preprocessing → pooling → loading → ablation (centering)
+  → validation with an independent implementation (vanilla HF pipeline).
+- The distinction between a **pipeline artifact** and an **intrinsic limitation
+  of the checkpoint**: here the case is settled in favor of the latter.
+- A reusable principle: *a bad model cannot be rescued by post-processing* —
+  centering only brings a marginal gain (+0.017 of kNN@1) because the problem
+  lies upstream (flat embeddings), not in anisotropy.
