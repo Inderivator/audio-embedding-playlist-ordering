@@ -228,5 +228,3 @@ application, and not yet a validated deliverable.
 
 ## Repository structure
 
-**todo:** confirm actual layout (`notebooks/` vs project root) and final
-module responsibilities.
