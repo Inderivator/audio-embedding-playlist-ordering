@@ -196,7 +196,14 @@ def degeneracy_report(results):
 # %% Cellule 5 - Niveau 1 : séparation intra / inter-genre
 def genre_similarity_matrix(names, sim):
     """Sim moyenne par couple de genres ; intra = off-diag du sous-bloc."""
-    from data_prep import parse_name
+    # Lazy import (avoids loading data_prep deps for pure-geometry probes).
+    # Try relative first (package mode: `playlist_similarity.clap_diagnostics`),
+    # fall back to flat import (notebook mode: src/playlist_similarity on
+    # sys.path). Targeted `except ImportError`, never `except Exception`.
+    try:
+        from .data_prep import parse_name
+    except ImportError:  # pragma: no cover - flat/notebook path
+        from data_prep import parse_name
     names = [str(n) for n in names]
     labels = np.array([parse_name(nm)[0] for nm in names])
     genres = sorted(set(labels))
@@ -327,7 +334,12 @@ def clap_config_diff(model_a="laion/clap-htsat-unfused",
 # %% Cellule 8 - Niveau 3 (optionnel) : probe ciblé
 def _pick_probe_pairs(names, n_pairs=5, seed=0):
     """Choisit ~`2*n_pairs` indices formant des paires inter-genre."""
-    from data_prep import parse_name
+    # Lazy import (see `genre_similarity_matrix`): try relative first, fall
+    # back to flat import for notebook mode.
+    try:
+        from .data_prep import parse_name
+    except ImportError:  # pragma: no cover - flat/notebook path
+        from data_prep import parse_name
     labels = np.array([parse_name(str(n))[0] for n in names])
     genres = sorted(set(labels))
     rng = np.random.default_rng(seed)
@@ -353,7 +365,12 @@ def probe_forward(models=("clap", "larger_clap_music"),
     `wav_dir` s'obtient via `data_prep.ensure_wavs(...)`.
     """
     from pathlib import Path
-    from model_zoo import _EMBEDDERS, MODELS, load_model, unload_model
+    # Lazy import (avoids loading torch/transformers for pure-geometry probes).
+    # Try relative first (package mode), fall back to flat import (notebook).
+    try:
+        from .model_zoo import _EMBEDDERS, MODELS, load_model, unload_model
+    except ImportError:  # pragma: no cover - flat/notebook path
+        from model_zoo import _EMBEDDERS, MODELS, load_model, unload_model
 
     if wav_dir is None:
         raise ValueError("passer wav_dir=... (résultat de ensure_wavs)")
@@ -414,7 +431,11 @@ def clap_pool_ablation(model_name="larger_clap_music", wav_dir=None,
     bien le maillon faible.
     """
     from pathlib import Path
-    from model_zoo import MODELS, _EMBEDDERS, load_model
+    # Lazy import (see `probe_forward`): relative first, then flat fallback.
+    try:
+        from .model_zoo import MODELS, _EMBEDDERS, load_model
+    except ImportError:  # pragma: no cover - flat/notebook path
+        from model_zoo import MODELS, _EMBEDDERS, load_model
 
     if model_name not in ("clap", "larger_clap_music"):
         raise ValueError(
