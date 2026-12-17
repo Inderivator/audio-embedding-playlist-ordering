@@ -1,32 +1,29 @@
-# %% [markdown]
-# # Data prep
+# %% Data preparation
 #
-# Extraction des cellules 2 a 6 de `Traitement_Playlist.py` : tout ce qui
-# concerne la decouverte de la playlist et la conversion des fichiers audio
-# en WAV. Aucune logique de modele ici.
+# Audio discovery and conversion to WAV. No model logic here.
 #
-# Import typique depuis un autre script :
+# Typical import from other scripts:
 #
-#     from data_prep import ensure_wavs, parse_name, find_track
-#
-# %% Cellule 1 - Imports
+#     from playlist_similarity.data_prep import ensure_wavs, parse_name, find_track
+
+# %% Imports
 import subprocess
 from pathlib import Path
 
 
-# %% Cellule 2 - Configuration globale
-# Racine ou sont stockes les WAV convertis (sous un sous-dossier par selection).
+# %% Configuration
+# Root directory for converted WAVs (one subdirectory per selection).
 WAV_ROOT = Path("data/wav")
 
 
-# %% Cellule 3 - Localisation du projet
+# %% Project location
 def find_project_dir(name):
-    """Cherche un dossier 'name' en partant du CWD puis en remontant les parents."""
+    """Look up a directory named `name` starting from CWD then walking parents."""
     candidates = [Path.cwd()]
     try:
         candidates.append(Path(__file__).resolve().parent)
     except NameError:
-        pass  # pas de __file__ dans un vrai notebook / interpreteur
+        pass  # no __file__ in a plain notebook / interpreter
     bases = []
     for c in candidates:
         bases.extend([c, *c.parents])
@@ -38,23 +35,23 @@ def find_project_dir(name):
 
 
 def selection_tag(playlist_name, subdirs):
-    """Etiquette unique par selection, pour ne pas melanger les calculs."""
+    """Unique tag per selection, to keep caches separate across runs."""
     if not subdirs:
         return f"{playlist_name}__all"
     return f"{playlist_name}__" + "-".join(sorted(subdirs))
 
 
-# %% Cellule 4 - Utilitaires de nommage / selection de morceau
+# %% Naming / track lookup helpers
 def parse_name(name):
-    """Separe (genre, titre) depuis un identifiant 'genre__titre'."""
-    genre, titre = name.split("__", 1)
-    return genre, titre
+    """Split (genre, title) from an identifier 'genre__title'."""
+    genre, title = name.split("__", 1)
+    return genre, title
 
 
 def find_track(query, names):
-    """Retrouve l'indice d'un morceau a partir de :
-       - son nom exact (ex. 'House__titre'),
-       - un fragment de nom (insensible a la casse)."""
+    """Find the index of a track given either:
+       - its exact name (e.g. 'House__title'),
+       - a substring of its name (case-insensitive)."""
     q = str(query).strip()
 
     exact = [i for i, n in enumerate(names) if n == q]
@@ -68,15 +65,15 @@ def find_track(query, names):
     candidates = exact or sub
     if candidates:
         raise ValueError(
-            f"Ambigu pour {query!r}. Candidats : "
+            f"Ambiguous query {query!r}. Candidates: "
             f"{[names[i] for i in candidates[:10]]}"
         )
-    raise ValueError(f"Aucun morceau ne correspond a {query!r}.")
+    raise ValueError(f"No track matches {query!r}.")
 
 
-# %% Cellule 5 - Conversion ffmpeg (mp3/m4a -> wav)
+# %% ffmpeg conversion (mp3/m4a -> wav)
 def convert_to_wav(input_path, output_path, sr=48000):
-    """Convertit n'importe quel format audio en WAV mono 48 kHz via ffmpeg."""
+    """Convert any audio format to mono 48 kHz WAV via ffmpeg."""
     if output_path.exists():
         return output_path
     cmd = [
@@ -89,34 +86,34 @@ def convert_to_wav(input_path, output_path, sr=48000):
     return output_path
 
 
-# %% Cellule 6 - Definition : selection + conversion
+# %% Selection and conversion
 AUDIO_EXTS = {".mp3", ".m4a", ".wav", ".flac", ".aac"}
 
 
 def track_id(genre, stem):
-    """Identifiant unique d'un morceau, prefixe par le genre."""
+    """Unique identifier for a track, prefixed by its genre."""
     return f"{genre}__{stem}"
 
 
 def list_tracks(input_dir, subdirs=()):
-    """Liste les morceaux (chemin_audio, genre) ranges par sous-dossier.
+    """List tracks (audio_path, genre) grouped by subdirectory.
 
-    `subdirs` restreint la selection a certains sous-dossiers ; une valeur vide
-    (ou None) prend tous les sous-dossiers disponibles.
+    `subdirs` restricts the selection to specific subdirectories; an empty value
+    (or None) takes every available subdirectory.
 
-    L'ordre de retour (sous-dossiers tries, puis fichiers tries par nom, donc
-    lexicographique) ne sert QUE la reproductibilite : il fige la correspondance
-    indice <-> fichier pour que noms, embeddings en cache et matrices de
-    similarite restent alignes d'une execution a l'autre. Il n'a aucune
-    signification semantique et ne cherche pas a reproduire un tri humain.
+    The return order (sorted subdirectories, then files sorted by name, i.e.
+    lexicographic) is only for reproducibility: it pins the index <-> file
+    mapping so that names, cached embeddings, and similarity matrices stay
+    aligned from one run to the next. It carries no semantic meaning and does
+    not attempt to mimic a human ordering.
     """
     available = sorted(p.name for p in input_dir.iterdir() if p.is_dir())
     selected = set(subdirs) if subdirs else set(available)
     unknown = selected - set(available)
     if unknown:
         raise ValueError(
-            f"Sous-dossier(s) introuvable(s) dans {input_dir} : "
-            f"{sorted(unknown)}. Disponibles : {available}"
+            f"Subdirectory(ies) not found in {input_dir}: "
+            f"{sorted(unknown)}. Available: {available}"
         )
 
     tracks = []
@@ -128,20 +125,20 @@ def list_tracks(input_dir, subdirs=()):
 
 
 def build_wavs(input_dir, wav_dir, subdirs=()):
-    """Convertit tous les morceaux selectionnes en WAV (idempotent).
+    """Convert all selected tracks to WAV (idempotent).
 
-    Comme `convert_to_wav` ne fait rien si la destination existe deja, relancer
-    cette fonction est un no-op sur une selection deja convertie.
+    Because `convert_to_wav` is a no-op when the destination already exists,
+    re-running this function on an already-converted selection does nothing.
     """
     tracks = list_tracks(input_dir, subdirs)
     if not tracks:
-        print(f"Aucun fichier audio trouve pour {input_dir} "
-              f"(selection : {subdirs or 'tous les sous-dossiers'}).")
+        print(f"No audio files found for {input_dir} "
+              f"(selection: {subdirs or 'all subdirectories'}).")
         return []
 
     wav_dir.mkdir(parents=True, exist_ok=True)
     genres = sorted({g for _, g in tracks})
-    print(f"{len(tracks)} fichiers detectes - genres : {', '.join(genres)}.")
+    print(f"{len(tracks)} files detected - genres: {', '.join(genres)}.")
 
     out = []
     for i, (src, genre) in enumerate(tracks, 1):
@@ -153,21 +150,21 @@ def build_wavs(input_dir, wav_dir, subdirs=()):
     return out
 
 
-# %% Cellule 7 - Fonction haut niveau utilisee par Benchmark_Modeles.py
+# %% High-level entry point used by Benchmark_Modeles.py
 def ensure_wavs(playlist_name, subdirs=()):
-    """Garantit que les WAV existent pour la selection et renvoie (wav_dir, tag).
+    """Ensure WAVs exist for the selection and return (wav_dir, tag).
 
-    - Retrouve le dossier de la playlist (recherche dans le CWD et ses parents).
-    - Convertit tout ce qui n'est pas deja present (idempotent).
-    - Renvoie le dossier WAV et le tag de run, a utiliser comme cle de cache
-      par `model_zoo.get_embeddings`.
+    - Locates the playlist directory (searching CWD and its parents).
+    - Converts anything not already present (idempotent).
+    - Returns the WAV directory and the run tag, to be used as a cache key
+      by `model_zoo.get_embeddings`.
     """
     input_dir = find_project_dir(playlist_name)
     if input_dir is None:
         raise FileNotFoundError(
-            f"Dossier de playlist '{playlist_name}' introuvable. Verifie son "
-            "nom et son emplacement, ou lance le script depuis la racine du "
-            f"projet (dossier courant actuel : {Path.cwd()})."
+            f"Playlist directory '{playlist_name}' not found. Check its name "
+            "and location, or run the script from the project root "
+            f"(current working directory: {Path.cwd()})."
         )
     tag = selection_tag(playlist_name, subdirs)
     wav_dir = WAV_ROOT / tag
