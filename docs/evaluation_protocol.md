@@ -19,10 +19,11 @@ Evaluation is carried out under two complementary regimes:
 - **Regime A — genre-labeled (`Playlist_Test`)**: the signal is **coarse**.
   It ranks models on a standard retrieval task, but is not enough to judge
   fine-grained “vibe” similarity.
-- **Regime B — human-reference (`Party House`)**: the signal is an
-  **estimate** of fine-grained similarity, supported by a manually ordered
-  playlist. It targets the actual task, but its human reference is not
-  ground truth.
+- **Regime B — listening-based (`Party House`)**: the signal is **human
+  listening** — a by-ear comparison of the orderings each model produces on
+  a tightly scoped playlist. The manually ordered playlist is only a
+  *qualitative aid*; it is not ground truth and is not the basis of any
+  metric.
 
 ## Regime A — Genre-labeled (`Playlist_Test`)
 
@@ -42,32 +43,23 @@ Metrics (formulas in `docs/methodology.md`; scores in `docs/results.md`):
 - **To be completed:** remaining metrics and any artist-level analysis
   (see the multi-track-per-artist setup described above).
 
-## Regime B — Human-reference (`Party House`)
+## Regime B — Listening-based (`Party House`)
 
 `Party House` is a **manually ordered** playlist restricted to **at most
 3-4 house subgenres**. This narrow scope defines a **fine-grained**
 evaluation: the tracks can closely resemble each other, so the regime tests
 whether the models capture the subtleties that separate these subgenres.
 
-As the reference is a human judgement, the primary evaluation is
+As the reference is a human judgement, the evaluation is
 **listening-based**: the orderings produced by each model are auditioned
 transition by transition, and the ability of the models to order by “vibe”
 is compared by ear. According to the README, this is the only reliable
 measure of the target concept.
 
-To back this comparison with a **relative**, reproducible signal, the
-following indicators are computed against the manual order (their scores,
-when available, are reported in `docs/results.md`):
-
-- `mean_consecutive_cost` — mean similarity between consecutive tracks.
-- `knn_preservation` — relative preservation of the model’s kNN structure
-  with respect to the human order.
-- `permutation_null` — statistical baseline (permutations) for the
-  significance of the consecutive cost.
-
-These indicators measure **agreement with one particular order**, which is
-not ground truth; their role is to rank models relative to each other,
-ahead of and alongside the listening comparison.
+Because the manual ordering is subjective and is not ground truth, it is
+**not** used as the basis of any metric: the ordering survives only in the
+file names and serves as a *qualitative aid* to navigate the candidate
+orderings. This regime is therefore evaluated by ear only.
 
 > **To be completed:** write up the actual listening protocol (which models,
 > in what order, blind or AB comparison) and report the qualitative
@@ -83,9 +75,7 @@ ahead of and alongside the listening comparison.
 > orders very probably exist. I therefore do not treat it as a measurable
 > target to reproduce. The only reliable judge of “same vibe” is human:
 > listen to the transitions and compare how each candidate model orders a
-> playlist. The quantitative indicators computed against my order are only
-> a **relative** signal *between* models, in support of the listening
-> comparison, never a verdict on their own.
+> playlist.
 
 ## Small errors compound (working hypothesis)
 
