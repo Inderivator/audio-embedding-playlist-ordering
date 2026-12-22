@@ -20,8 +20,7 @@
   similarity task that neither standard genre labels nor DJ-oriented cues
   (BPM, key/harmonic compatibility) capture.
 - **Approach:** benchmark pretrained audio embedding models under two
-  complementary evaluation regimes: **genre-labeled** and **listening-based**
-  (supported by a human-ordered playlist).
+  complementary evaluation regimes: **genre-labeled** and **listening-based**.
 - **Headline result:** `clap` (`laion/clap-htsat-unfused`) leads on the
   genre-labeled playlist — kNN@1=0.967, kNN@5=0.800, AUC=0.934 (raw), and
   kNN@1=0.933, kNN@5=0.823, AUC=0.942 after centering. These scores are a
@@ -80,16 +79,12 @@ bottleneck of the whole project.
 
 ### On the human reference and its limits
 
-For the second benchmark (`Party House`) I do have a manually ordered
-playlist. It is useful as a *qualitative* reference, but it is not ground
-truth: my way of ordering is not an absolute answer, and better orderings
-very likely exist. I therefore do not treat my ordering as a measurable
-target to be reproduced, and **no quantitative metric is computed against
-it**. The only reliable judge of "same vibe" is a human one — listening to
-the transitions and comparing how each candidate model orders a playlist.
-The evaluation of this playlist is therefore purely listening-based, and the
-manual ordering only serves as an aid to navigate the candidate orderings;
-it is never the basis of a score.
+`Party House` has no ground-truth labels: whether two tracks share a "vibe"
+is a judgment call, not an absolute answer, and better orderings very likely
+exist. The only reliable judge of "same vibe" is a human one — listening to
+the transitions and comparing how each candidate model orders a playlist. The
+evaluation of this playlist is therefore purely listening-based: qualitative,
+with no quantitative metric attached.
 
 ---
 
@@ -98,7 +93,7 @@ it is never the basis of a score.
 | Playlist | Size | Reference labels | Role |
 |---|---|---|---|
 | `Playlist_Test` | 60 tracks (6 genres × 10) | Genre (subfolder) | Coarse-grained benchmark. Built with six distinct genres to measure genre discrimination; some subfolders contain several tracks by the **same artist**, to probe "artist signature" similarity. |
-| `Party House` | 382 tracks | **None** (no ground truth) | Fine-grained benchmark. A manually ordered playlist (at most 3-4 house subgenres); the ordering survives only in the file names and is used as a *qualitative aid*, never as ground truth nor as the basis of any metric. |
+| `Party House` | 382 tracks | **None** (no ground truth) | Fine-grained benchmark. A house playlist covering at most 3-4 house subgenres, with no reference labels: evaluated listening-based only (see Regime B). |
 
 The audio files are not distributed with this repository (copyright + size).
 The reconstruction recipe via `data_prep` is owned by `docs/datasets.md` —
@@ -137,21 +132,12 @@ their scores are in "Comparative results (raw vs centered + L2)".
 
 **Regime B — Listening-based (`Party House`)**
 
-The reference is a human judgment, so the evaluation is **purely
+No reference labels exist for this playlist, so the evaluation is **purely
 listening-based**: the orderings produced with each model are auditioned
-transition by transition, and the models' ability to order by "vibe" is
-compared by ear. This is the only measurement of the target notion that I
-consider trustworthy.
-
-Consistent with the dataset description above, my manual ordering is **not**
-used as ground truth and **no metric is computed against it**: no
-cost-on-consecutive-tracks, no ordering-preservation score, no
-significance-versus-null indicator. Reporting such numbers would turn a
-single subjective ordering into a pseudo-objective target, which is exactly
-what this benchmark refuses to do. The protocol, its limits and the
-"small errors compound" discussion are owned by `docs/evaluation_protocol.md`
-— including the listening protocol actually used (which models, in which
-order, blind or AB comparison) and the qualitative conclusions it led to.
+transition by transition, and their ability to order by "vibe" is compared by
+ear. No quantitative metric is involved. The listening protocol, its limits
+and the qualitative conclusions it led to are owned by
+`docs/evaluation_protocol.md`.
 
 ---
 
@@ -176,8 +162,7 @@ centered + L2)", "Models evaluated", "Excluded / suspended models".
 
 **todo:** qualitative comparison of `clap` — the only model evaluated on this
 playlist (CPU-only compute, playlist too long for the other models; extension
-planned via Colab T4). The comparison is listening-based only: no score is
-computed against my manual ordering. Tracked in `docs/results.md`.
+planned via Colab T4). Tracked in `docs/results.md`.
 
 ---
 
