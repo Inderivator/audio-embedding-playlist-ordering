@@ -29,7 +29,3 @@ notebooks/data/
 # Third-party code cloned locally (installed via pyproject extras or scripts/).
 third_party/
 
-# Local context — never committed
-AGENTS.md
-Contributing.md
-notebooks/Context.md
