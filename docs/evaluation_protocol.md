@@ -20,10 +20,8 @@ Evaluation is carried out under two complementary regimes:
   It ranks models on a standard retrieval task, but is not enough to judge
   fine-grained “vibe” similarity.
 - **Regime B — listening-based (`Party House`)**: the signal is **human
-  listening** — a by-ear comparison of the orderings each model produces on
-  a tightly scoped playlist. The manually ordered playlist is only a
-  *qualitative aid*; it is not ground truth and is not the basis of any
-  metric.
+  listening**, i.e. a by-ear comparison of the orderings each model produces
+  on a tightly scoped playlist.
 
 ## Regime A — Genre-labeled (`Playlist_Test`)
 
@@ -36,7 +34,7 @@ vibe.
 In some subfolders, several tracks by the **same artist** are included, to
 probe the ability of the models to recognise an **artist signature**.
 
-Metrics (formulas in `docs/methodology.md`; scores in `docs/results.md`):
+Metrics:
 
 - `kNN@1`, `kNN@5` — same-genre retrieval.
 - `AUC` — same-genre separability across all pairs.
@@ -52,18 +50,14 @@ whether the models capture the subtleties that separate these subgenres.
 
 As the reference is a human judgement, the evaluation is
 **listening-based**: the orderings produced by each model are auditioned
-transition by transition, and the ability of the models to order by “vibe”
-is compared by ear. According to the README, this is the only reliable
-measure of the target concept.
+transition by transition, and their ability to order by “vibe” is compared
+by ear.
 
-Because the manual ordering is subjective and is not ground truth, it is
-**not** used as the basis of any metric: the ordering survives only in the
-file names and serves as a *qualitative aid* to navigate the candidate
-orderings. This regime is therefore evaluated by ear only.
-
-> **To be completed:** write up the actual listening protocol (which models,
-> in what order, blind or AB comparison) and report the qualitative
-> conclusions it led to.
+Because that manual ordering is subjective and is not ground truth (see the
+next section), it is **never** used as the basis of a metric: the ordering
+survives only in the file names and serves as a *qualitative aid* to
+navigate the candidate orderings. This regime is therefore evaluated by ear
+only.
 
 ## The human reference and its limits
 
