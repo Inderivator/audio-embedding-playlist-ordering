@@ -22,11 +22,7 @@ import re
 import numpy as np
 from scipy.stats import rankdata
 from IPython.display import display
-
-try:
-    from .data_prep import find_track
-except ImportError:  # flat layout (notebook / ad hoc usage)
-    from data_prep import find_track
+from playlist_similarity.data_prep import find_track
 
 
 # %% Cell 2 - Tolerant parsing and natural sorting
