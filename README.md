@@ -84,11 +84,12 @@ For the second benchmark (`Party House`) I do have a manually ordered
 playlist. It is useful as a *qualitative* reference, but it is not ground
 truth: my way of ordering is not an absolute answer, and better orderings
 very likely exist. I therefore do not treat my ordering as a measurable
-target to be reproduced. The only reliable judge of "same vibe" is a human
-one — listening to the transitions and comparing how each candidate model
-orders a playlist. The quantitative indicators computed against my ordering
-are used only as a relative signal *between* models, in support of the
-ear-based comparison, never as a verdict on their own.
+target to be reproduced, and **no quantitative metric is computed against
+it**. The only reliable judge of "same vibe" is a human one — listening to
+the transitions and comparing how each candidate model orders a playlist.
+The evaluation of this playlist is therefore purely listening-based, and the
+manual ordering only serves as an aid to navigate the candidate orderings;
+it is never the basis of a score.
 
 ---
 
@@ -134,29 +135,23 @@ their scores are in "Comparative results (raw vs centered + L2)".
   (figures: `plot_heatmap`, `confusion_matrix` in
   `src/playlist_similarity/benchmark_metrics.py`).
 
-**Regime B — Human-reference (`Party House`)**
+**Regime B — Listening-based (`Party House`)**
 
-The reference is a human judgment, so the primary evaluation is
-**listening-based**: the orderings produced with each model are auditioned
+The reference is a human judgment, so the evaluation is **purely
+listening-based**: the orderings produced with each model are auditioned
 transition by transition, and the models' ability to order by "vibe" is
 compared by ear. This is the only measurement of the target notion that I
 consider trustworthy.
 
-To support this comparison with a reproducible, *relative* signal, the
-following indicators are computed against my manual ordering. They measure
-*agreement with one particular ordering*, which is not ground truth; their
-role is to rank models against each other prior to — and alongside — the
-listening comparison:
-
-- `mean_consecutive_cost` — average similarity between consecutive tracks
-- `knn_preservation` — how well the model preserves kNN structure relative
-  to the human ordering
-- `permutation_null` — statistical baseline for consecutive-cost significance
-
-The protocol, its limits and the "small errors compound" discussion are owned
-by `docs/evaluation_protocol.md` — including the listening protocol actually
-used (which models, in which order, blind or AB comparison) and the
-qualitative conclusions it led to.
+Consistent with the dataset description above, my manual ordering is **not**
+used as ground truth and **no metric is computed against it**: no
+cost-on-consecutive-tracks, no ordering-preservation score, no
+significance-versus-null indicator. Reporting such numbers would turn a
+single subjective ordering into a pseudo-objective target, which is exactly
+what this benchmark refuses to do. The protocol, its limits and the
+"small errors compound" discussion are owned by `docs/evaluation_protocol.md`
+— including the listening protocol actually used (which models, in which
+order, blind or AB comparison) and the qualitative conclusions it led to.
 
 ---
 
@@ -181,8 +176,8 @@ centered + L2)", "Models evaluated", "Excluded / suspended models".
 
 **todo:** qualitative comparison of `clap` — the only model evaluated on this
 playlist (CPU-only compute, playlist too long for the other models; extension
-planned via Colab T4), plus the order-agreement indicators as a relative
-signal. Tracked in `docs/results.md`.
+planned via Colab T4). The comparison is listening-based only: no score is
+computed against my manual ordering. Tracked in `docs/results.md`.
 
 ---
 
