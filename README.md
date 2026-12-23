@@ -35,6 +35,16 @@
 
 ## Motivation
 
+### A personal starting point
+
+This project started from a personal frustration: sorting my playlists by hand
+— track by track — was tedious and unsatisfying. I had already tried playlist
+reorderers based on metadata (BPM, harmonic compatibility, …), and their
+results were consistently disappointing: two tracks can share the same tempo
+and key yet feel completely different. I wanted a tool that could capture the
+"vibe"/"mood" of a track beyond metadata, which led to exploring pretrained
+audio embedding models as the underlying representation.
+
 ### The end goal: a vibe-based playlist reorderer
 
 The long-term goal of this project is a **playlist reorderer** that produces
@@ -46,7 +56,22 @@ here is different: only the mood/"vibe" of the tracks matters. Two tracks
 should follow each other when their vibe is close, regardless of tempo or key
 compatibility.
 
-### Why the embedding model has to be evaluated before anything else
+### Why this is a hard problem
+
+A genre classifier is not a solution: the task requires discriminating
+*between tracks of the same genre*. Two techno tracks can sit at opposite
+ends of a mood spectrum, and a coarse label cannot tell them apart. What is
+needed is a representation sensitive to the music's "vibe" at a granularity
+finer than any existing genre taxonomy.
+
+The task is also hard because errors are not isolated: an incorrect similarity
+judgment has a direct effect on the ordering, and a wrong link between two
+tracks can propagate along the sequence. My working intuition is that these
+errors compound and can snowball — a hypothesis, not a demonstrated result —
+which makes the quality of the underlying similarity metric the critical
+bottleneck of the whole project.
+
+### Why evaluate embedding models first
 
 A reorderer is only as good as the similarity it optimizes. The ordering
 system itself — cost function, search procedure, whatever it is — can be
@@ -57,24 +82,6 @@ evaluating which pretrained audio embedding model is capable of fine-grained
 musical similarity judgments. The benchmarks in this repository are that
 evaluation, and they are what decides which model the application should be
 built on.
-
-### Why genre labels are not enough
-
-A genre classifier is not a solution: the task requires discriminating
-*between tracks of the same genre*. Two techno tracks can sit at opposite
-ends of a mood spectrum, and a coarse label cannot tell them apart. What is
-needed is a representation sensitive to the music's "vibe" at a granularity
-finer than any existing genre taxonomy — which is exactly what the benchmarks
-here probe.
-
-### Small errors compound
-
-The task is hard because errors are not isolated: an incorrect similarity
-judgment has a direct effect on the ordering, and a wrong link between two
-tracks can propagate along the sequence. My working intuition is that these
-errors compound and can snowball — a hypothesis, not a demonstrated result —
-which makes the quality of the underlying similarity metric the critical
-bottleneck of the whole project.
 
 ---
 
@@ -147,9 +154,10 @@ model table is in "Models evaluated", and the excluded / suspended models in
 
 ### `Party House` — listening-based regime
 
-**todo:** qualitative comparison of `clap` — the only model evaluated on this
-playlist (CPU-only compute, playlist too long for the other models; extension
-planned via Colab T4). Tracked in `docs/results.md`.
+**Not yet evaluated.** A qualitative comparison of `clap` — the only model
+evaluated on this playlist (CPU-only compute, playlist too long for the other
+models; extension planned via Colab T4) — is planned but not yet carried out.
+Tracked in `docs/results.md`.
 
 ---
 
@@ -160,22 +168,6 @@ planned via Colab T4). Tracked in `docs/results.md`.
 checkpoint, not a pipeline bug — see `docs/case_study_larger_clap.md`. Within
 the CLAP family, `clap` (`laion/clap-htsat-unfused`) is the checkpoint
 retained; this does **not** make it the model selected for the project.
-
----
-
-## Toward an application — playlist reorderer
-
-The end goal is a **vibe-based playlist reorderer**: given an unsorted
-playlist, produce an ordering that follows fine-grained musical proximity.
-The benchmark presented here is what decides which embedding model this
-application should be built on.
-
-A first experimental draft lives in `experiments/ordering_experiment.py`
-(`order_tracks_between`): given an embedding matrix and two fixed endpoint
-tracks (start/end indices), it orders the intermediate tracks between them so
-that consecutive similarities are as high as possible. This is an early
-prototype — an exploration of the ordering procedure, not the finished
-application, and not yet a validated deliverable.
 
 ---
 
@@ -211,6 +203,13 @@ application, and not yet a validated deliverable.
         ├── benchmark_metrics.py     #   kNN@k, AUC, confusion matrix, centering/whitening, figures
         ├── clap_diagnostics.py      #   hubness, degeneracy, genre-separation diagnostics
         └── graph_postprocess.py     #   kNN graph construction (reorderer brick, not benchmark)
+
+The scripts in `experiments/` are throwaway explorations, not deliverables. In
+particular, `order_tracks_between` (in `ordering_experiment.py`) is an early
+prototype of the ordering procedure: given an embedding matrix and two fixed
+endpoint tracks (start/end indices), it orders the intermediate tracks between
+them so that consecutive similarities are as high as possible — an exploration
+of the ordering step, not yet a validated deliverable.
 
 ### Where to look
 
