@@ -11,6 +11,29 @@
 > owns the pipeline, the similarity matrix (`center_l2`) definition and
 > rationale, and the metric formulas.
 
+## Scope — why benchmark rather than train
+
+The long-term goal of the project is a playlist reorderer, but its target task
+— "vibe similarity" — is not specified enough to be learned directly. It has
+no canonical labels, no reference dataset, and no accepted metric beyond human
+listening (cf. `docs/evaluation_protocol.md`). Building such a dataset is a
+project in itself: it would require defining an annotation protocol for
+fine-grained "vibe closeness", collecting pairwise judgments at scale, and
+validating inter-annotator agreement — all before any training could start.
+Independently of the data question, training (or even fine-tuning) a music
+foundation model is out of the compute budget this project was developed
+under: CPU-only personal compute, with free Colab T4 sessions planned for the
+later listening-based stages.
+
+Benchmarking existing pretrained audio embedding models is therefore the
+rational first step: before a reorderer can be built, a model whose embeddings
+preserve fine-grained similarity has to be identified. This repository holds
+that evaluation — it is a benchmark project, not a training project, and the
+absence of model training is a deliberate scoping decision rather than an
+oversight. The ordering step itself (still an early prototype — see
+`experiments/ordering_experiment.py`) is designed to be built on top of the
+selected model's embeddings.
+
 ## Pipeline overview
 
 The pipeline has four phases; the disk artifacts of each phase are shown in
