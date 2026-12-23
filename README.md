@@ -58,30 +58,26 @@ compatibility.
 
 ### Why this is a hard problem
 
-A genre classifier is not a solution: the task requires discriminating
-*between tracks of the same genre*. Two techno tracks can sit at opposite
-ends of a mood spectrum, and a coarse label cannot tell them apart. What is
-needed is a representation sensitive to the music's "vibe" at a granularity
-finer than any existing genre taxonomy.
+The task sits at a finer granularity than coarse classification. Two techno
+tracks can sit at opposite ends of a mood spectrum, so what is needed is a
+representation sensitive to the music's "vibe" at a granularity that no
+existing genre taxonomy provides. The signal is weaker, more subjective, and
+not annotated by any reference label: telling apart tracks that a human would
+place in the same bucket is intrinsically harder than telling buckets apart.
 
-The task is also hard because errors are not isolated: an incorrect similarity
-judgment has a direct effect on the ordering, and a wrong link between two
-tracks can propagate along the sequence. My working intuition is that these
-errors compound and can snowball — a hypothesis, not a demonstrated result —
-which makes the quality of the underlying similarity metric the critical
-bottleneck of the whole project.
+The ordering step itself will have to face concrete problems that are already
+visible:
 
-### Why evaluate embedding models first
-
-A reorderer is only as good as the similarity it optimizes. The ordering
-system itself — cost function, search procedure, whatever it is — can be
-perfect: if the underlying representation does not judge "vibe" similarity
-the way a human listener does, the resulting order will be wrong. The first
-phase of the project is therefore *not* building the reorderer, but
-evaluating which pretrained audio embedding model is capable of fine-grained
-musical similarity judgments. The benchmarks in this repository are that
-evaluation, and they are what decides which model the application should be
-built on.
+- **Error propagation (snowballing).** Each next track is chosen relative to
+  the sequence built so far, so a wrong link does not stay local: it shifts
+  the reference point for every subsequent choice and can derail the rest of
+  the sequence.
+- **Hubness.** A track that behaves as a hub may already have been placed
+  earlier in the sequence. When the nearest neighbour of a track is no longer
+  available, the algorithm has to fall back on its 2nd, 3rd — or, on long
+  playlists, even further — nearest neighbours. Evaluating a model on `nn@1`
+  alone therefore does not reflect what the ordering step will actually have
+  to work with.
 
 ---
 
