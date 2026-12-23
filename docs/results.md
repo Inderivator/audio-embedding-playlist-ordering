@@ -13,14 +13,6 @@
 > **Next step (see `README.md`):** the other models (`mert_95m`, `mert_330m`,
 > `muq_large`, `musicfm`) are more expensive than `clap`; the local machine has
 > only a CPU, so the next benchmark run is planned on a Google Colab **T4**.
->
-> **Missing information (to be completed later):**
-> - Reconcile the gap: `README.md` marks `clap` centered kNN@1 = **todo**,
->   while this document reports 0.933.
-> - Add a Regime B (`Party House`) section with the order-agreement indicators
->   (`mean_consecutive_cost`, `knn_preservation`, `permutation_null`) — the
->   indicators themselves are owned by `docs/evaluation_protocol.md`.
-> - Complete the `Playlist_Test` per-model observations in the README.
 
 ## Purpose
 
