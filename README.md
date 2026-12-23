@@ -22,10 +22,9 @@
 - **Approach:** benchmark pretrained audio embedding models under two
   complementary evaluation regimes: **genre-labeled** and **listening-based**.
 - **Headline result:** `clap` (`laion/clap-htsat-unfused`) leads on the
-  genre-labeled playlist — kNN@1=0.967, kNN@5=0.800, AUC=0.934 (raw), and
-  kNN@1=0.933, kNN@5=0.823, AUC=0.942 after centering. These scores are a
-  **genre-separability proxy**; **no model is selected yet** — the
-  listening-based comparison remains required (see `docs/results.md`).
+  genre-labeled playlist, but listening-based comparisons did not single out
+  any model on fine-grained similarity. **No model is selected yet** — all
+  scores are in `docs/results.md`.
 - **Case study:** `laion/larger_clap_music` was rejected after a structured
   diagnostic eliminating 5 hypotheses — the collapse is intrinsic to the
   checkpoint, not a bug in our pipeline.
@@ -77,15 +76,6 @@ errors compound and can snowball — a hypothesis, not a demonstrated result —
 which makes the quality of the underlying similarity metric the critical
 bottleneck of the whole project.
 
-### On the human reference and its limits
-
-`Party House` has no ground-truth labels: whether two tracks share a "vibe"
-is a judgment call, not an absolute answer, and better orderings very likely
-exist. The only reliable judge of "same vibe" is a human one — listening to
-the transitions and comparing how each candidate model orders a playlist. The
-evaluation of this playlist is therefore purely listening-based: qualitative,
-with no quantitative metric attached.
-
 ---
 
 ## Datasets
@@ -93,7 +83,7 @@ with no quantitative metric attached.
 | Playlist | Size | Reference labels | Role |
 |---|---|---|---|
 | `Playlist_Test` | 60 tracks (6 genres × 10) | Genre (subfolder) | Coarse-grained benchmark. Built with six distinct genres to measure genre discrimination; some subfolders contain several tracks by the **same artist**, to probe "artist signature" similarity. |
-| `Party House` | 382 tracks | **None** (no ground truth) | Fine-grained benchmark. A house playlist covering at most 3-4 house subgenres, with no reference labels: evaluated listening-based only (see Regime B). |
+| `Party House` | 382 tracks | **None** | Fine-grained benchmark playlist. A house playlist covering at most 3-4 house subgenres, with no reference labels: whether two tracks share a "vibe" is a judgment call, not an absolute answer, and better orderings very likely exist. Its evaluation is therefore purely listening-based (Regime B) — the current track order is only used to display the similarity heatmap, never as a reference. |
 
 The audio files are not distributed with this repository (copyright + size).
 The reconstruction recipe via `data_prep` is owned by `docs/datasets.md` —
@@ -148,15 +138,12 @@ Full tables, layer sweep, sample-size discussion and interpretation →
 
 ### `Playlist_Test` — genre-labeled regime
 
-| Model | Centering | kNN@1 | kNN@5 | AUC |
-|---|---|---|---|---|
-| `clap` (`laion/clap-htsat-unfused`) | no | 0.967 | 0.800 | 0.934 |
-| `clap` (`laion/clap-htsat-unfused`) | yes | 0.933 | 0.823 | 0.942 |
-
-The other models (`mert_95m` layer 7, `mert_330m` layer 10, `muq_large`,
-`musicfm`), plus `larger_clap_music` (rejected) and the suspended `musicfm`
-layer sweep, are covered in `docs/results.md` — "Comparative results (raw vs
-centered + L2)", "Models evaluated", "Excluded / suspended models".
+`clap` (`laion/clap-htsat-unfused`) is the best model at separating genres,
+but it does not stand out from the other models on fine-grained similarity:
+listening-based comparisons did not single out any model. All model scores
+are in `docs/results.md` — "Comparative results (raw vs centered + L2)"; the
+model table is in "Models evaluated", and the excluded / suspended models in
+"Excluded / suspended models".
 
 ### `Party House` — listening-based regime
 
@@ -168,25 +155,11 @@ planned via Colab T4). Tracked in `docs/results.md`.
 
 ## Case study — rejecting `larger_clap_music`
 
-`laion/larger_clap_music` produced near-collinear embeddings (mean cosine
-similarity ≈ 0.95) on `Playlist_Test`, making the representation unusable for
-this task. A structured diagnostic eliminated all plausible bug hypotheses:
-
-| Hypothesis | Test | Outcome |
-|---|---|---|
-| Preprocessing differs from `clap` | Config diff | Ruled out — identical |
-| Pooling choice | `pooler` vs `mean_hidden` | Ruled out — 0.953 vs 0.961, no gain |
-| Loading bug in `model_zoo` | Forward probe on 9 tracks | Ruled out — `clap` min=0.532/mean=0.717 vs `larger` min=0.920/mean=0.980 |
-| Anisotropy recoverable by centering | Centering ablation | Ruled out — kNN@1 +0.017 only; kNN@5 max 0.310 vs 0.800 for `clap` |
-| Loading / caching bug outside `model_zoo` | Vanilla HF pipeline | Ruled out — collapse confirmed (min=0.819, mean=0.936, 193.9M params) |
-
-**Verdict:** the checkpoint itself is flat. This is not a bug in our pipeline
-and it is not recoverable without retraining, so the model is unusable for
-this task. Within the CLAP family, `clap` (`laion/clap-htsat-unfused`) is the
-checkpoint retained — this does **not** make it the model selected for the
-project; model selection is still pending the listening-based comparison
-(see TL;DR and "What these metrics do and do not measure" in
-`docs/results.md`).
+`laion/larger_clap_music` was rejected after a structured diagnostic
+(5 hypotheses eliminated) showing its embeddings collapse is intrinsic to the
+checkpoint, not a pipeline bug — see `docs/case_study_larger_clap.md`. Within
+the CLAP family, `clap` (`laion/clap-htsat-unfused`) is the checkpoint
+retained; this does **not** make it the model selected for the project.
 
 ---
 
